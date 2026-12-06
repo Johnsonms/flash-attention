@@ -30,9 +30,7 @@ def test_native_pv_requires_qk_scales(pv_inputs, missing):
 @pytest.mark.parametrize(
     "kwargs,match",
     [
-        ({"causal": True}, "noncausal"),
-        ({"window_size": (None, 0)}, "noncausal"),
-        ({"window_size": (32, 32)}, "nonlocal"),
+        ({"window_size": (32, 32)}, "local"),
         ({"num_splits": 2}, "unsplit"),
         ({"learnable_sink": torch.ones(1)}, "sinks"),
         ({"score_mod": lambda x: x}, "modifiers"),
@@ -49,6 +47,36 @@ def test_native_pv_rejects_unsupported_public_modes(
     q, k, v, scales = pv_inputs
     with pytest.raises(NotImplementedError, match=match):
         interface.flash_attn_func(q, k, v, scales=scales, **kwargs)
+
+
+@pytest.mark.parametrize("kwargs", [{"causal": True}, {"window_size": (None, 0)}])
+def test_causal_native_pv_requires_original_v(pv_inputs, kwargs):
+    q, k, v, scales = pv_inputs
+    with pytest.raises(ValueError, match="requires original v_bf16"):
+        interface.flash_attn_func(q, k, v, scales=scales, **kwargs)
+
+
+@pytest.mark.parametrize("invalid", ["dtype", "shape", "device"])
+def test_causal_native_pv_validates_original_v(pv_inputs, invalid):
+    q, k, v, scales = pv_inputs
+    v_bf16 = v.to(torch.bfloat16)
+    if invalid == "dtype":
+        v_bf16 = v_bf16.float()
+    elif invalid == "shape":
+        v_bf16 = v_bf16[:, :-1]
+    else:
+        v_bf16 = torch.empty(v.shape, dtype=torch.bfloat16, device="meta")
+    with pytest.raises(ValueError, match="same shape and device"):
+        interface.flash_attn_func(q, k, v, scales=scales._replace(v_bf16=v_bf16), causal=True)
+
+
+def test_native_pv_rejects_unused_original_v(pv_inputs):
+    q, k, v, scales = pv_inputs
+    v_bf16 = v.to(torch.bfloat16)
+    with pytest.raises(ValueError, match="only used by causal"):
+        interface.flash_attn_func(q, k, v, scales=scales._replace(v_bf16=v_bf16))
+    with pytest.raises(ValueError, match="v_bf16 requires"):
+        interface.flash_attn_func(q, k, v, scales=scales._replace(v=None, v_bf16=v_bf16))
 
 
 @pytest.mark.parametrize(
@@ -101,3 +129,18 @@ def test_qk_only_still_requires_bf16_v(pv_inputs):
     q, k, v, scales = pv_inputs
     with pytest.raises(ValueError, match="QK MXFP8 requires e4m3 Q/K and bf16 V"):
         interface.flash_attn_func(q, k, v, scales=scales._replace(v=None))
+
+
+@pytest.mark.parametrize("value", ["lazy", "FP32", None])
+def test_pv_normalizer_rejects_unknown_value(pv_inputs, value):
+    q, k, v, scales = pv_inputs
+    with pytest.raises(ValueError, match='"rounded_p" or "fp32"'):
+        interface.flash_attn_func(q, k, v, scales=scales._replace(pv_normalizer=value))
+
+
+def test_fp32_pv_normalizer_requires_native_pv(pv_inputs):
+    q, k, v, scales = pv_inputs
+    with pytest.raises(ValueError, match="requires native MXFP8 PV"):
+        interface.flash_attn_func(
+            q, k, v.to(torch.bfloat16), scales=scales._replace(v=None, pv_normalizer="fp32")
+        )
