@@ -1274,12 +1274,24 @@ def _flash_attn_fwd(
         # used page by a per-CTA copy of the V descriptor. A tile holds at least one token's
         # rows of one KV head (at least min(heads per KV head, 64) of them when packed), so
         # ceil(heads per KV head / 64) tiles per packed token bound the tiles; x2 for 2CTA
-        # clusters. Persistent grids are at most a cluster-rounded SM count.
+        # clusters. With varlen Q (cu_seqlens_q / seqused_q) the varlen scheduler also pads
+        # every batch entry by up to one cluster tile, empty entries included:
+        # grid_x = (rows + batch * (c * T - 1)) // T <= rows // T + c * batch per scheduled
+        # head (c <= 2), as in the non-MLA bound above. Persistent grids are at most a
+        # cluster-rounded SM count.
         n_q_tokens = qv.shape[0] if cu_seqlens_q is not None else qv.shape[0] * qv.shape[1]
         tiles_per_token = (
             (qhead_per_kvhead + 63) // 64 if config.pack_gqa else qhead_per_kvhead
         )
-        n_tiles = n_q_tokens * num_head_kv * tiles_per_token * num_splits
+        n_batch_pad = (
+            2 * (cu_seqlens_q.shape[0] - 1) + 1 if cu_seqlens_q is not None
+            else 2 * qv.shape[0] + 1 if seqused_q is not None
+            else 0
+        )
+        heads_sched = num_head_kv if config.pack_gqa else num_head_kv * qhead_per_kvhead
+        n_tiles = (
+            n_q_tokens * num_head_kv * tiles_per_token + n_batch_pad * heads_sched
+        ) * num_splits
         n_ctas = max(2 * n_tiles, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=qv.device)
 
