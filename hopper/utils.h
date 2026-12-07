@@ -34,10 +34,10 @@ using namespace cute;
 // reduce the size of the compiled binary.
 // Adapted from https://github.com/vllm-project/vllm/blob/4d29e91be84d27ca313d657eee92c067439a4c23/csrc/quantization/cutlass_w8a8/scaled_mm_c2x.cuh#L55
 template <typename Kernel>
-struct enable_sm90_or_later : Kernel {
+struct enable_sm90 : Kernel {
     template <typename... Args>
     CUTLASS_DEVICE void operator()(Args&&... args) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
         Kernel::operator()(std::forward<Args>(args)...);
 #endif
     }
@@ -96,6 +96,25 @@ static __device__ __forceinline__ T run(T x, Operator &op) {
     return x;
 }
 };
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+CUTLASS_HOST_DEVICE
+int div_floor(cutlass::FastDivmod const& divmod, int dividend) {
+    // Take care of the negative case: https://stackoverflow.com/questions/39304681/division-with-negative-dividend-but-rounded-towards-negative-infinity
+    // Maybe the compiler will turn the -1 - * into bit negation operation, I haven't checked.
+    return dividend >= 0 ? divmod.divide(dividend) : -1 - divmod.divide(-1 - dividend);
+}
+
+CUTLASS_HOST_DEVICE
+int round_down(cutlass::FastDivmod const& divmod, int dividend) {
+    return div_floor(divmod, dividend) * divmod.divisor;
+}
+
+CUTLASS_HOST_DEVICE
+int round_up(cutlass::FastDivmod const& divmod, int dividend) {
+    return div_floor(divmod, dividend - 1) * divmod.divisor + divmod.divisor;
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -235,21 +254,6 @@ auto mma_partition_fragment_AB(Mma const& mma, Tensor0 const& tensor0) {
 template <bool zero_init=false, int wg_wait=0, bool SwapAB=false, int M_slice=-1,
         typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
 CUTLASS_DEVICE void gemm(TiledMma& tiled_mma, Tensor0 const& tCrA, Tensor1 const& tCrB, Tensor2& tCrC) {
-#ifndef FLASHATTENTION_DISABLE_FP8_TWO_LEVEL_ACCUMULATION
-    static constexpr bool Is_FP8 = cute::is_same_v<typename Tensor0::value_type, cutlass::float_e4m3_t> 
-        || cute::is_same_v<typename Tensor0::value_type, cutlass::float_e5m2_t>;
-    static constexpr bool Use_Two_Level = Is_FP8 && !zero_init;
-    
-    auto tCrC_original = cute::make_fragment_like(tCrC);
-    if constexpr (Use_Two_Level) {
-        // Copy original values to backup
-        #pragma unroll
-        for (int i = 0; i < cute::size(tCrC); ++i) {
-            tCrC_original(i) = tCrC(i);
-        }
-        cute::clear(tCrC);
-    }
-#endif
     if constexpr (M_slice >= 0) {
         static constexpr int MMA_M = decltype(size<1>(tCrC))::value;
         static_assert(M_slice < MMA_M);
@@ -316,15 +320,6 @@ CUTLASS_DEVICE void gemm(TiledMma& tiled_mma, Tensor0 const& tCrA, Tensor1 const
             }
         }
     }
-
-#ifndef FLASHATTENTION_DISABLE_FP8_TWO_LEVEL_ACCUMULATION
-    if constexpr (Use_Two_Level) {
-        #pragma unroll
-        for (int i = 0; i < cute::size(tCrC); ++i) {
-            tCrC(i) = tCrC_original(i) + tCrC(i);  // Add temp results to original
-        }
-    }
-#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -386,69 +381,6 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
     }
 }
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-template <bool zero_init=false, typename Atom, typename TA, typename TB, typename TC>
-CUTLASS_DEVICE void gemm_sm100(Atom& atom, TA const& tA, TB const& tB, TC&& tC) {
-    static constexpr int rA = decltype(rank(tA))::value;
-    static constexpr int rB = decltype(rank(tB))::value;
-    static constexpr int rC = decltype(rank(tC))::value;
-    static_assert(rA == 3 && rB == 3 && rC == 3);
-
-    if constexpr (zero_init) { atom.accumulate_ = decltype(atom.accumulate_)::Zero; }
-    CUTLASS_PRAGMA_UNROLL
-    for (int k_block = 0; k_block < size<2>(tA); k_block++) {
-        cute::gemm(atom, tA(_,_,k_block), tB(_,_,k_block), tC);
-        atom.accumulate_ = decltype(atom.accumulate_)::One;
-    }
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-template <class a_type, class b_type, class c_type,
-          int M, int N, UMMA::Major a_major, UMMA::Major b_major,
-          UMMA::ScaleIn a_neg, UMMA::ScaleIn b_neg, class... TAs, class... TMs>
-CUTE_HOST_DEVICE constexpr
-auto
-to_tiled_mma_sm100_ts(
-    TiledMMA<MMA_Atom<
-      MMA_Traits<SM100_MMA_F8F6F4_SS, a_type, b_type, c_type,
-                    cute::C<M>, cute::C<N>,
-                    cute::integral_constant<UMMA::Major, a_major>,
-                    cute::integral_constant<UMMA::Major, b_major>,
-                    cute::integral_constant<UMMA::ScaleIn, a_neg>,
-                    cute::integral_constant<UMMA::ScaleIn, b_neg>>,
-      TAs...>, TMs...>) {
-
-  return TiledMMA<MMA_Atom<
-    MMA_Traits<SM100_MMA_F8F6F4_TS<a_type, b_type, c_type,
-                                M, N,
-                                a_major, b_major,
-                                a_neg, b_neg, UMMA::Saturate::False>>,
-    TAs...>, TMs...>{};
-}
-
-template <class a_type, class b_type, class c_type,
-          int M, int N, UMMA::Major a_major, UMMA::Major b_major,
-          UMMA::ScaleIn a_neg, UMMA::ScaleIn b_neg, class... TAs, class... TMs>
-CUTE_HOST_DEVICE constexpr
-auto
-to_tiled_mma_sm100_ts(
-    TiledMMA<MMA_Atom<
-      SM100_MMA_F16BF16_SS<a_type, b_type, c_type,
-                    M, N,
-                    a_major,
-                    b_major,
-                    a_neg,
-                    b_neg>,
-      TAs...>, TMs...>) {
-  return TiledMMA<MMA_Atom<
-    SM100_MMA_F16BF16_TS<a_type, b_type, c_type,
-                                M, N,
-                                a_major, b_major,
-                                a_neg, b_neg, UMMA::Saturate::False>,
-    TAs...>, TMs...>{};
-}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -511,6 +443,39 @@ CUTLASS_DEVICE void copy(TiledCopy<CopyAtom, TV, Tiler> const &tiled_copy, Tenso
                     cute::copy(copy_atom.with(predicate_mn && (Is_even_K || predicate_K(k))), S(_, m, k), D(_, m, k));
                 }
             }
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Zero rows [row_limit, kBlockN) of a (kBlockN, kHeadDim) K or V tile in smem.
+// With varlen, TMA loads the last K/V tile in full, so its rows past seqlen_k hold whatever the buffer
+// has there (e.g. NaN in unused KV cache entries). Masking makes P and dS zero on those rows, but
+// 0 * NaN = NaN in the GEMMs that read K or V.
+template <int NumThreads, typename Engine, typename Layout>
+CUTLASS_DEVICE void clear_rows_from(Tensor<Engine, Layout> const &sX, int const row_limit, int const thread_idx) {
+    using Element = typename Engine::value_type;
+    static constexpr int kBlockN = decltype(size<0>(sX))::value;
+    static constexpr int kHeadDim = decltype(size<1>(sX))::value;
+    static constexpr int kElemsPerStore = sizeof(cute::uint128_t) / sizeof(Element);
+    static_assert(kHeadDim % kElemsPerStore == 0);
+    static constexpr int kThreadsPerRow = cute::gcd(kHeadDim / kElemsPerStore, 8);
+    auto tiled_copy = make_tiled_copy(
+        Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{},
+        cute::Layout<Shape<Int<NumThreads / kThreadsPerRow>, Int<kThreadsPerRow>>, Stride<Int<kThreadsPerRow>, _1>>{},
+        cute::Layout<Shape<_1, Int<kElemsPerStore>>>{});
+    auto thr_copy = tiled_copy.get_thread_slice(thread_idx);
+    Tensor tXsX = thr_copy.partition_D(sX);
+    Tensor tXcX = thr_copy.partition_D(cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{}));
+    Tensor tXrX = make_tensor<Element>(shape(tXsX(_, _0{}, _0{})));
+    clear(tXrX);
+    #pragma unroll
+    for (int m = 0; m < size<1>(tXsX); ++m) {
+        int const row = get<0>(tXcX(_0{}, m, _0{}));
+        if (row >= row_limit && row < kBlockN) {
+            #pragma unroll
+            for (int k = 0; k < size<2>(tXsX); ++k) { cute::copy(tiled_copy, tXrX, tXsX(_, m, k)); }
         }
     }
 }
@@ -673,16 +638,16 @@ CUTE_DEVICE T warp_prefix_sum(T val) {
 template<typename T>
 CUTE_DEVICE T warp_shfl_get(T val, int src_lane) {
     return __shfl_sync(0xffffffff, val, src_lane);
-};
+}
 
 template<typename T>
 CUTE_DEVICE T warp_shfl_get_last(T val) {
     return __shfl_sync(0xffffffff, val, cutlass::NumThreadsPerWarp - 1);
-};
+}
 
 CUTE_DEVICE int warp_last_true_laneid(bool cond) {
     return __popc(__ballot_sync(0xffffffff, cond));
-};
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
