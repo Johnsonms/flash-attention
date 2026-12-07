@@ -1269,6 +1269,19 @@ def _flash_attn_fwd(
         n_heads_sched = num_head_kv if q_mult > 1 else num_head
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
+    elif qv is not None and paged_kv_tma:
+        # MLA with TMA pages: the load warp bounds the V loads of a sequence's last, partially
+        # used page by a per-CTA copy of the V descriptor. A tile holds at least one token's
+        # rows of one KV head (at least min(heads per KV head, 64) of them when packed), so
+        # ceil(heads per KV head / 64) tiles per packed token bound the tiles; x2 for 2CTA
+        # clusters. Persistent grids are at most a cluster-rounded SM count.
+        n_q_tokens = qv.shape[0] if cu_seqlens_q is not None else qv.shape[0] * qv.shape[1]
+        tiles_per_token = (
+            (qhead_per_kvhead + 63) // 64 if config.pack_gqa else qhead_per_kvhead
+        )
+        n_tiles = n_q_tokens * num_head_kv * tiles_per_token * num_splits
+        n_ctas = max(2 * n_tiles, 2 * num_sms) + 8
+        tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=qv.device)
 
     compile_key = (
         # use_dynamic_varlen only decides who allocates the semaphore, whose presence is keyed
@@ -1614,6 +1627,7 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink=learnable_sink_tensor,
                 mOlo=o_lo_tensor,
+                tensormap_workspace=tensormap_workspace_tensor,
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1708,6 +1722,7 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                tensormap_workspace,
             )
         else:
             call_args = [
@@ -4050,8 +4065,9 @@ def flash_attn_varlen_func(
     page_table: paged KV. When pages load by TMA (a page holds whole key tiles), a tile loads
         every row of its block, including rows past seqused_k in a sequence's last, partially
         used page. Their scores are masked, but P = 0 times a NaN V row is still NaN, so those
-        rows must be finite (their values do not matter). Pages a sequence does not use may hold
-        anything, including NaN, also for a sequence with seqused_k = 0.
+        rows must be finite (their values do not matter), except with qv (MLA), whose kernels
+        zero-fill them. Pages a sequence does not use may hold anything, including NaN, also
+        for a sequence with seqused_k = 0.
 
     max_seqlen_q/k: optional scalar length bounds. With Blackwell cumulative
         lengths, tensor hints are not read on the host. A Python integer also

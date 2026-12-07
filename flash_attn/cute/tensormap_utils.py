@@ -29,10 +29,11 @@ def cta_tensormap_slot(workspace: cute.Tensor):
     return manager, gmem_ptr, desc_ptr
 
 
-def bound_rows(mX: cute.Tensor, rows_end) -> cute.Tensor:
-    """mX with its rows mode (mode 1) cut at rows_end; descriptor extents must stay >= 1."""
+def bound_rows(mX: cute.Tensor, rows_end, mode: int = 1) -> cute.Tensor:
+    """mX with its rows mode (mode 1 by default) cut at rows_end; descriptor extents must stay
+    >= 1."""
     shape = list(mX.shape)
-    shape[1] = cutlass.max(rows_end, 1)
+    shape[mode] = cutlass.max(rows_end, 1)
     return cute.make_tensor(mX.iterator, cute.make_layout(tuple(shape), stride=mX.stride))
 
 
@@ -41,3 +42,16 @@ def acquire_tensormap(manager: TensorMapManager, gmem_ptr: cute.Pointer):
     """Make a rewritten descriptor visible to this thread's TMA loads and prefetch it."""
     manager.fence_tensormap_update(gmem_ptr)
     cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[gmem_ptr.toint()])
+
+
+@cute.jit
+def paged_tail_rows(seqlen_k: cutlass.Int32, page_size: cutlass.Int32):
+    """(last_page_start, tail_rows) of a paged sequence: its last page starts at token
+    last_page_start and holds tail_rows < page_size used rows, or tail_rows = page_size when the
+    last page is full or the sequence is empty (nothing to bound)."""
+    last_page_start = cutlass.Int32(0)
+    tail_rows = page_size
+    if seqlen_k > 0:
+        last_page_start = (seqlen_k - 1) // page_size * page_size
+        tail_rows = seqlen_k - last_page_start
+    return last_page_start, tail_rows
