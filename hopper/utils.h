@@ -34,10 +34,10 @@ using namespace cute;
 // reduce the size of the compiled binary.
 // Adapted from https://github.com/vllm-project/vllm/blob/4d29e91be84d27ca313d657eee92c067439a4c23/csrc/quantization/cutlass_w8a8/scaled_mm_c2x.cuh#L55
 template <typename Kernel>
-struct enable_sm90 : Kernel {
+struct enable_sm90_or_later : Kernel {
     template <typename... Args>
     CUTLASS_DEVICE void operator()(Args&&... args) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
         Kernel::operator()(std::forward<Args>(args)...);
 #endif
     }
@@ -96,25 +96,6 @@ static __device__ __forceinline__ T run(T x, Operator &op) {
     return x;
 }
 };
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-CUTLASS_HOST_DEVICE
-int div_floor(cutlass::FastDivmod const& divmod, int dividend) {
-    // Take care of the negative case: https://stackoverflow.com/questions/39304681/division-with-negative-dividend-but-rounded-towards-negative-infinity
-    // Maybe the compiler will turn the -1 - * into bit negation operation, I haven't checked.
-    return dividend >= 0 ? divmod.divide(dividend) : -1 - divmod.divide(-1 - dividend);
-}
-
-CUTLASS_HOST_DEVICE
-int round_down(cutlass::FastDivmod const& divmod, int dividend) {
-    return div_floor(divmod, dividend) * divmod.divisor;
-}
-
-CUTLASS_HOST_DEVICE
-int round_up(cutlass::FastDivmod const& divmod, int dividend) {
-    return div_floor(divmod, dividend - 1) * divmod.divisor + divmod.divisor;
-}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -254,6 +235,21 @@ auto mma_partition_fragment_AB(Mma const& mma, Tensor0 const& tensor0) {
 template <bool zero_init=false, int wg_wait=0, bool SwapAB=false, int M_slice=-1,
         typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
 CUTLASS_DEVICE void gemm(TiledMma& tiled_mma, Tensor0 const& tCrA, Tensor1 const& tCrB, Tensor2& tCrC) {
+#ifndef FLASHATTENTION_DISABLE_FP8_TWO_LEVEL_ACCUMULATION
+    static constexpr bool Is_FP8 = cute::is_same_v<typename Tensor0::value_type, cutlass::float_e4m3_t> 
+        || cute::is_same_v<typename Tensor0::value_type, cutlass::float_e5m2_t>;
+    static constexpr bool Use_Two_Level = Is_FP8 && !zero_init;
+    
+    auto tCrC_original = cute::make_fragment_like(tCrC);
+    if constexpr (Use_Two_Level) {
+        // Copy original values to backup
+        #pragma unroll
+        for (int i = 0; i < cute::size(tCrC); ++i) {
+            tCrC_original(i) = tCrC(i);
+        }
+        cute::clear(tCrC);
+    }
+#endif
     if constexpr (M_slice >= 0) {
         static constexpr int MMA_M = decltype(size<1>(tCrC))::value;
         static_assert(M_slice < MMA_M);
@@ -320,6 +316,15 @@ CUTLASS_DEVICE void gemm(TiledMma& tiled_mma, Tensor0 const& tCrA, Tensor1 const
             }
         }
     }
+
+#ifndef FLASHATTENTION_DISABLE_FP8_TWO_LEVEL_ACCUMULATION
+    if constexpr (Use_Two_Level) {
+        #pragma unroll
+        for (int i = 0; i < cute::size(tCrC); ++i) {
+            tCrC(i) = tCrC_original(i) + tCrC(i);  // Add temp results to original
+        }
+    }
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
