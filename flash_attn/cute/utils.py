@@ -4,6 +4,7 @@ import math
 import hashlib
 import inspect
 import os
+import sys
 import types
 from functools import cache, partial
 from typing import Type, Callable, Optional, Tuple, overload, NamedTuple
@@ -152,10 +153,45 @@ def _get_bwd_tile_n_override() -> Optional[int]:
     return tile_n
 
 
+def _const_key(value) -> bytes:
+    """Process-independent key for a code object constant: nested code objects (lambdas,
+    comprehensions, inner functions) recursively, frozensets in sorted order (their iteration
+    order follows the per-process string hash seed)."""
+    if isinstance(value, types.CodeType):
+        return b"code:" + _code_key(value)
+    if isinstance(value, (tuple, frozenset)):
+        items = [_const_key(v) for v in value]
+        if isinstance(value, frozenset):
+            items.sort()
+        return f"{type(value).__name__}(".encode() + b",".join(items) + b")"
+    return f"{type(value).__name__}:{value!r}".encode()
+
+
+def _code_key(code: types.CodeType) -> bytes:
+    """Fingerprint of a code object: bytecode, constants and the global / attribute names it
+    reads. inspect.getsource cannot tell apart two lambdas on one source line and cannot read
+    exec-generated code; their bytecode alone does not hold their constants (x + 1 vs x + 2)."""
+    hasher = hashlib.sha256(code.co_code)
+    hasher.update(b"consts(" + b",".join(_const_key(c) for c in code.co_consts) + b")")
+    hasher.update(f"names={code.co_names!r}".encode())
+    return hasher.hexdigest().encode()
+
+
+def _source_code(func) -> Optional[types.CodeType]:
+    """func's code as written. Tracing a @cute.jit function replaces its __code__ with the
+    preprocessed code and keeps the original in _original_code; keying the original keeps the
+    key the same before and after a trace."""
+    code = getattr(func, "_original_code", None)
+    if not isinstance(code, types.CodeType):
+        code = getattr(func, "__code__", None)
+    return code if isinstance(code, types.CodeType) else None
+
+
 def _closure_value_key(value, seen: frozenset) -> str:
     """Process-independent key for a captured value. The repr of a function, class or module
     holds its address, which would make the compile key (and the disk cache entry) differ in
-    every process: name module-level ones, and hash nested functions and lambdas by their code.
+    every process: name module-level ones, and hash nested, lambda, exec-generated and decorator
+    wrapper functions by their code and captures.
     seen holds the ids of the functions being hashed further up: a captured function that is
     one of them (a self- or mutually recursive helper) gets a stable placeholder instead of a
     hash, which would recurse forever."""
@@ -164,27 +200,57 @@ def _closure_value_key(value, seen: frozenset) -> str:
     if isinstance(value, type):
         return f"type:{value.__module__}.{value.__qualname__}"
     base = getattr(value, "__wrapped__", value)
+    if isinstance(value, types.FunctionType) and base is not value:
+        # A decorator's wrapper (functools.wraps copies the wrapped name): key the wrapper's own
+        # code and captures too, so deco(2)(helper) and deco(3)(helper) differ.
+        if id(value) in seen:
+            return f"fn:cycle:{value.__qualname__}"
+        inner = seen | {id(value)}
+        hasher = hashlib.sha256(_code_key(_source_code(value)))
+        hasher.update(_closure_value_key(base, inner).encode())
+        for cell in value.__closure__ or ():
+            try:
+                hasher.update(_closure_value_key(cell.cell_contents, inner).encode())
+            except ValueError:  # a cell not yet assigned
+                hasher.update(b"cell:empty")
+        for attr in ("__defaults__", "__kwdefaults__"):
+            hasher.update(f"{attr}={getattr(value, attr, None)!r}".encode())
+        return f"wrapper:{hasher.hexdigest()}"
     if isinstance(base, types.FunctionType):
-        if "<locals>" in base.__qualname__ or "<lambda>" in base.__qualname__:
-            if id(base) in seen:
-                return f"fn:cycle:{base.__qualname__}"
-            return f"fn:{hash_callable(value, set_cute_hash=False, _seen=seen)}"
-        return f"fn:{base.__module__}.{base.__qualname__}"
+        if _named_by_module(base):
+            return f"fn:{base.__module__}.{base.__qualname__}"
+        # nested functions, lambdas, exec-generated helpers: no name tells them apart
+        if id(base) in seen:
+            return f"fn:cycle:{base.__qualname__}"
+        return f"fn:{hash_callable(value, set_cute_hash=False, _seen=seen)}"
     return repr(value)
+
+
+def _named_by_module(func: types.FunctionType) -> bool:
+    """Whether module.qualname resolves to func (or to a decorator wrapping it), so the name
+    identifies it. False for nested functions and lambdas, and for exec-generated or
+    rebound functions, whose names say nothing about their code."""
+    obj = sys.modules.get(func.__module__)
+    for part in func.__qualname__.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return False
+    return obj is func or getattr(obj, "__wrapped__", None) is func
 
 
 def _compute_base_hash(func: Callable, _seen: frozenset = frozenset()) -> str:
     """Compute a hash from callable code and captured compile-time values."""
     seen = _seen | {id(func)}
+    code = _source_code(func)
     try:
-        data = inspect.getsource(func).encode()
+        data = inspect.getsource(code if code is not None else func).encode()
     except (OSError, TypeError):
-        if hasattr(func, "__code__") and func.__code__ is not None:
-            data = func.__code__.co_code
-        else:
-            data = repr(func).encode()
+        data = b"" if code is not None else repr(func).encode()
 
     hasher = hashlib.sha256(data)
+    if code is not None:
+        # The source misses what tells same-line lambdas apart, and exec-generated code has none.
+        hasher.update(_code_key(code))
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
         for cell in func.__closure__:
