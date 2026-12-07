@@ -1,6 +1,10 @@
 """Unit tests for flash_attn.cute.utils module."""
 
 import functools
+import json
+import os
+import subprocess
+import sys
 
 from flash_attn.cute import utils as cute_utils
 from flash_attn.cute.utils import hash_callable
@@ -18,6 +22,74 @@ def with_keyword_default(value):
         return arg
 
     return inner
+
+
+# Factories for the captured-function tests. Module level, so a subprocess can load this file and
+# build the same callables.
+_MODULE_LAMBDA_A = lambda x: x + 1  # noqa: E731
+_MODULE_LAMBDA_B = lambda x: x + 2  # noqa: E731
+
+
+def make_lambda_closure(offset):
+    shift = lambda x: x + offset  # noqa: E731
+
+    def mask_mod(q_idx, kv_idx):
+        return shift(q_idx) >= kv_idx
+
+    return mask_mod
+
+
+def make_module_lambda_closure(fn):
+    def mask_mod(q_idx, kv_idx):
+        return fn(q_idx) >= kv_idx
+
+    return mask_mod
+
+
+def make_self_recursive(limit):
+    def helper(n):
+        return helper(n - 1) if n > limit else n
+
+    def mask_mod(q_idx, kv_idx):
+        return helper(q_idx) >= kv_idx
+
+    return mask_mod
+
+
+def make_mutually_recursive(limit):
+    def even(n):
+        return True if n <= limit else odd(n - 1)
+
+    def odd(n):
+        return False if n <= limit else even(n - 1)
+
+    def mask_mod(q_idx, kv_idx):
+        return even(q_idx) or q_idx >= kv_idx
+
+    return mask_mod
+
+
+def make_window(window):
+    def in_window(q_idx, kv_idx):
+        return q_idx - kv_idx < window
+
+    def mask_mod(q_idx, kv_idx):
+        return q_idx >= kv_idx and in_window(q_idx, kv_idx)
+
+    return mask_mod
+
+
+_FACTORIES = {
+    "lambda_closure": lambda: make_lambda_closure(3),
+    "module_lambda": lambda: make_module_lambda_closure(_MODULE_LAMBDA_A),
+    "self_recursive": lambda: make_self_recursive(0),
+    "mutually_recursive": lambda: make_mutually_recursive(0),
+    "window": lambda: make_window(128),
+}
+
+
+def _hashes():
+    return {name: hash_callable(f(), set_cute_hash=False) for name, f in _FACTORIES.items()}
 
 
 class TestHashCallable:
@@ -264,3 +336,56 @@ class TestHashCallableIntegration:
         # getsource should never be called because __cute_hash__ is set
         assert call_count[0] == 0, f"getsource was called {call_count[0]} times"
         assert hash1 == hash2 == hash3 == "inductor-generated-hash"
+
+
+class TestHashCallableCapturedFunctions:
+    """Captured functions are keyed by their code and captured values, not their address."""
+
+    def test_closure_over_lambda(self):
+        assert hash_callable(make_lambda_closure(3), set_cute_hash=False) == hash_callable(
+            make_lambda_closure(3), set_cute_hash=False
+        )
+        assert hash_callable(make_lambda_closure(3), set_cute_hash=False) != hash_callable(
+            make_lambda_closure(4), set_cute_hash=False
+        )
+
+    def test_module_level_lambdas_are_hashed_by_code(self):
+        # Module-level lambdas share the qualname "<lambda>", so a name key would collide.
+        assert hash_callable(
+            make_module_lambda_closure(_MODULE_LAMBDA_A), set_cute_hash=False
+        ) != hash_callable(make_module_lambda_closure(_MODULE_LAMBDA_B), set_cute_hash=False)
+
+    def test_self_recursive_helper(self):
+        h = hash_callable(make_self_recursive(0), set_cute_hash=False)
+        assert h == hash_callable(make_self_recursive(0), set_cute_hash=False)
+        assert h != hash_callable(make_self_recursive(1), set_cute_hash=False)
+
+    def test_mutually_recursive_helpers(self):
+        h = hash_callable(make_mutually_recursive(0), set_cute_hash=False)
+        assert h == hash_callable(make_mutually_recursive(0), set_cute_hash=False)
+        assert h != hash_callable(make_mutually_recursive(1), set_cute_hash=False)
+
+    def test_same_code_different_captured_constants(self):
+        # Two closures with identical code must not share a compile-cache entry when a captured
+        # constant differs, also when the constant sits in a captured helper.
+        assert hash_callable(make_window(128), set_cute_hash=False) != hash_callable(
+            make_window(256), set_cute_hash=False
+        )
+        assert hash_callable(make_window(128), set_cute_hash=False) == hash_callable(
+            make_window(128), set_cute_hash=False
+        )
+
+    def test_keys_are_stable_across_processes(self):
+        script = (
+            "import importlib.util, json, sys\n"
+            f"spec = importlib.util.spec_from_file_location({__name__!r}, {__file__!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            f"sys.modules[{__name__!r}] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "print(json.dumps(mod._hashes()))\n"
+        )
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+        out = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True
+        ).stdout
+        assert json.loads(out.strip().splitlines()[-1]) == _hashes()
