@@ -1301,6 +1301,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
             num_splits=num_splits,
+            kv_bounds=getattr(self.mask_mod, "__kv_bounds__", None),
+            aux_tensors=aux_data.tensors,
         )
         # The n_block range is shared by all CTAs of a K/V multicast cluster: it is the range
         # of the cluster's combined (tile_m * kv_cluster_m)-row block.
@@ -1316,6 +1318,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 window_size_right,
                 qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                 num_splits=num_splits,
+                kv_bounds=getattr(self.mask_mod, "__kv_bounds__", None),
+                aux_tensors=aux_data.tensors,
             )
         # Local kernel with per-sequence causal: a causal sequence keeps the left
         # window and gets a zero right window, i.e. causal sliding-window attention.
@@ -1333,6 +1337,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 Int32(0),
                 qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
                 num_splits=num_splits,
+                kv_bounds=getattr(self.mask_mod, "__kv_bounds__", None),
+                aux_tensors=aux_data.tensors,
             )
             # The K/V load range of a causal sequence, shared by a K/V multicast cluster
             # as for block_info_kv.
@@ -1350,6 +1356,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
                     ),
                     num_splits=num_splits,
+                    kv_bounds=getattr(self.mask_mod, "__kv_bounds__", None),
+                    aux_tensors=aux_data.tensors,
                 )
         AttentionMaskCls = partial(
             AttentionMask,
