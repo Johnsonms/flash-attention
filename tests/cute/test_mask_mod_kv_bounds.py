@@ -10,7 +10,7 @@ from cutlass import Int32
 from flash_attn.cute.interface import flash_attn_varlen_func
 from flash_attn.cute.utils import scalar_to_ssa, ssa_to_scalar
 
-IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+HAS_KV_BOUNDS = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10)
 
 
 def make_prefix_window_mask(window: int, with_bounds: bool, record_visits: bool = False):
@@ -110,7 +110,7 @@ CASES = [
 ]
 
 
-@pytest.mark.skipif(not IS_SM90, reason="__kv_bounds__ is used by the SM90 forward")
+@pytest.mark.skipif(not HAS_KV_BOUNDS, reason="__kv_bounds__ is used by the SM90 and SM100 forward")
 @pytest.mark.parametrize("seqs", CASES)
 def test_kv_bounds_matches_reference_and_unbounded(seqs):
     q, k, v, page_table, cu_q, seqused_k, ranges, window = make_inputs(seqs)
@@ -132,7 +132,7 @@ def test_kv_bounds_matches_reference_and_unbounded(seqs):
     torch.testing.assert_close(out, out_unbounded, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not IS_SM90, reason="__kv_bounds__ is used by the SM90 forward")
+@pytest.mark.skipif(not HAS_KV_BOUNDS, reason="__kv_bounds__ is used by the SM90 and SM100 forward")
 def test_kv_bounds_skips_blocks():
     seqs = [(4096, 4096, [(300, 555)])]
     q, k, v, page_table, cu_q, seqused_k, ranges, window = make_inputs(seqs)
