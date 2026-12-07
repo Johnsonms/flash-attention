@@ -4,6 +4,7 @@ import math
 import hashlib
 import inspect
 import os
+import types
 from functools import cache, partial
 from typing import Type, Callable, Optional, Tuple, overload, NamedTuple
 
@@ -153,6 +154,22 @@ def _get_bwd_tile_n_override() -> Optional[int]:
     return tile_n
 
 
+def _closure_value_key(value) -> str:
+    """Process-independent key for a captured value. The repr of a function, class or module
+    holds its address, which would make the compile key (and the disk cache entry) differ in
+    every process: name module-level ones, and hash nested functions by their code."""
+    if isinstance(value, types.ModuleType):
+        return f"module:{value.__name__}"
+    if isinstance(value, type):
+        return f"type:{value.__module__}.{value.__qualname__}"
+    base = getattr(value, "__wrapped__", value)
+    if isinstance(base, types.FunctionType):
+        if "<locals>" in base.__qualname__:
+            return f"fn:{hash_callable(value, set_cute_hash=False)}"
+        return f"fn:{base.__module__}.{base.__qualname__}"
+    return repr(value)
+
+
 def _compute_base_hash(func: Callable) -> str:
     """Compute a hash from callable code and captured compile-time values."""
     try:
@@ -167,7 +184,7 @@ def _compute_base_hash(func: Callable) -> str:
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
         for cell in func.__closure__:
-            hasher.update(repr(cell.cell_contents).encode())
+            hasher.update(_closure_value_key(cell.cell_contents).encode())
 
     # Factory-generated score/mask modifiers often capture specialization values
     # as defaults instead of closure cells. Those values affect generated code and
