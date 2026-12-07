@@ -4,6 +4,7 @@ import math
 import hashlib
 import inspect
 import os
+import types
 from functools import cache, partial
 from typing import Type, Callable, Optional, Tuple, overload, NamedTuple
 
@@ -151,8 +152,30 @@ def _get_bwd_tile_n_override() -> Optional[int]:
     return tile_n
 
 
-def _compute_base_hash(func: Callable) -> str:
+def _closure_value_key(value, seen: frozenset) -> str:
+    """Process-independent key for a captured value. The repr of a function, class or module
+    holds its address, which would make the compile key (and the disk cache entry) differ in
+    every process: name module-level ones, and hash nested functions and lambdas by their code.
+    seen holds the ids of the functions being hashed further up: a captured function that is
+    one of them (a self- or mutually recursive helper) gets a stable placeholder instead of a
+    hash, which would recurse forever."""
+    if isinstance(value, types.ModuleType):
+        return f"module:{value.__name__}"
+    if isinstance(value, type):
+        return f"type:{value.__module__}.{value.__qualname__}"
+    base = getattr(value, "__wrapped__", value)
+    if isinstance(base, types.FunctionType):
+        if "<locals>" in base.__qualname__ or "<lambda>" in base.__qualname__:
+            if id(base) in seen:
+                return f"fn:cycle:{base.__qualname__}"
+            return f"fn:{hash_callable(value, set_cute_hash=False, _seen=seen)}"
+        return f"fn:{base.__module__}.{base.__qualname__}"
+    return repr(value)
+
+
+def _compute_base_hash(func: Callable, _seen: frozenset = frozenset()) -> str:
     """Compute a hash from callable code and captured compile-time values."""
+    seen = _seen | {id(func)}
     try:
         data = inspect.getsource(func).encode()
     except (OSError, TypeError):
@@ -165,7 +188,12 @@ def _compute_base_hash(func: Callable) -> str:
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
         for cell in func.__closure__:
-            hasher.update(repr(cell.cell_contents).encode())
+            try:
+                contents = cell.cell_contents
+            except ValueError:  # a cell not yet assigned
+                hasher.update(b"cell:empty")
+                continue
+            hasher.update(_closure_value_key(contents, seen).encode())
 
     # Factory-generated score/mask modifiers often capture specialization values
     # as defaults instead of closure cells. Those values affect generated code and
@@ -180,13 +208,17 @@ def _compute_base_hash(func: Callable) -> str:
 
 
 def hash_callable(
-    func: Callable, mixer_attrs: Tuple[str] = _MIXER_ATTRS, set_cute_hash: bool = True
+    func: Callable,
+    mixer_attrs: Tuple[str] = _MIXER_ATTRS,
+    set_cute_hash: bool = True,
+    _seen: frozenset = frozenset(),
 ) -> str:
     """Hash a callable based on its code and captured compile-time values.
     Fast-path: if the callable (or its __wrapped__ base) has a ``__cute_hash__``
     attribute, that value is returned immediately as the base hash, then
     metadata dunders are mixed in to produce the final dict-key hash.
     set_cute_hash: whether or not to set func.__cute_hash__
+    _seen: internal; ids of the functions being hashed by the callers (cycle guard)
     """
     # Resolve base hash
     if hasattr(func, "__cute_hash__"):
@@ -198,7 +230,7 @@ def hash_callable(
         if hasattr(base_func, "__cute_hash__"):
             base_hash = base_func.__cute_hash__
         else:
-            base_hash = _compute_base_hash(base_func)
+            base_hash = _compute_base_hash(base_func, _seen)
 
             if set_cute_hash:
                 base_func.__cute_hash__ = base_hash
