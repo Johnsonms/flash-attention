@@ -683,10 +683,17 @@ def _validate_tensorwise_scales(
     assert v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2), (
         "TensorwiseScales are only supported for FP8 inputs"
     )
-    if check_layout:
-        for t, name in zip(scales, ("scales.q", "scales.k", "scales.v")):
-            if t is not None:
-                _validate_tensor(t, name, (batch_size, num_head_kv), torch.float32, v.device)
+    for t, name in zip(scales, ("scales.q", "scales.k", "scales.v")):
+        if t is None:
+            continue
+        if check_layout:
+            _validate_tensor(t, name, (batch_size, num_head_kv), torch.float32, v.device)
+        else:
+            # Shape and dtype only; strides and the 0-d form are checked per kernel path.
+            assert t.dtype == torch.float32, f"{name} dtype {t.dtype} != expected {torch.float32}"
+            assert t.ndim == 0 or tuple(t.shape) == (batch_size, num_head_kv), (
+                f"{name} shape {tuple(t.shape)} != expected {(batch_size, num_head_kv)}"
+            )
     if qv is not None and scales.k is not scales.v:
         # one tensor, not equal values: comparing values would sync the device
         assert q is None, (
@@ -880,9 +887,9 @@ def _flash_attn_fwd(
             and above 896 Q saturates silently. Fold larger Q into scales.k.
         config: Fully resolved forward config, or None for the default: an MlaFwdConfig with qv,
             else a FwdConfig.
-        q_descale/k_descale/v_descale: FP8 dequantization scales. For SM90 native FP8
-            each is a 0-d tensor or a (batch_size, num_head_kv) float32 tensor, which
-            may be broadcast (stride 0) along either dimension.
+        scales (TensorwiseScales) on SM90 native FP8: each member may also be a 0-d
+            tensor, and a (batch_size, num_head_kv) member may be broadcast (stride 0)
+            along either dimension.
         out_dtype: SM90 native FP8 output dtype, torch.float16 or torch.bfloat16. When
             omitted, a supplied `out` is authoritative; otherwise the output is bf16.
     """
@@ -1196,10 +1203,10 @@ def _flash_attn_fwd(
     if native_fp8:
         descale_layouts = tuple(
             _classify_descale_layout(t, name, batch_size, num_head_kv, device)
-            for t, name in ((q_descale, "q_descale"), (k_descale, "k_descale"), (v_descale, "v_descale"))
+            for t, name in ((q_descale, "scales.q"), (k_descale, "scales.k"), (v_descale, "scales.v"))
         )
     elif is_fp8 or fp8_kv_dequant:
-        for t, name in ((q_descale, "q_descale"), (k_descale, "k_descale"), (v_descale, "v_descale")):
+        for t, name in ((q_descale, "scales.q"), (k_descale, "scales.k"), (v_descale, "scales.v")):
             if t is not None:
                 _validate_tensor(
                     t,
@@ -1210,7 +1217,7 @@ def _flash_attn_fwd(
                 )
     else:
         assert q_descale is None and k_descale is None and v_descale is None, (
-            "q_descale/k_descale/v_descale are only supported for FP8 inputs"
+            "TensorwiseScales are only supported for FP8 inputs"
         )
 
     if fp8_kv_dequant and any(

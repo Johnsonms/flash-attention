@@ -21,6 +21,9 @@ def test_window_normalization(causal, left, right, expected):
     assert _resolve_causal_local_window(causal, left, right) == expected
 
 
-def test_mask_mod_preserves_window():
+def test_mask_mod_keeps_causal_window():
+    # vLLM fork: causal / local block ranges compose with a mask_mod (the kernel applies
+    # both), so the window is normalized as without one instead of being passed through.
     mask_mod = object()
-    assert _resolve_causal_local_window(True, -1, 0, mask_mod) == (False, False, -1, 0)
+    assert _resolve_causal_local_window(True, -1, 0, mask_mod) == (True, False, None, None)
+    assert _resolve_causal_local_window(False, 3, -2, mask_mod) == (False, True, 3, None)
