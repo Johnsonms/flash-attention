@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 
 from flash_attn.cute import utils as cute_utils
 from flash_attn.cute.utils import hash_callable
@@ -111,6 +112,13 @@ def module_helper(x):
     return x
 
 
+def make_function_default():
+    def mask_mod(q_idx, kv_idx, helper=module_helper):
+        return helper(q_idx) >= kv_idx
+
+    return mask_mod
+
+
 def make_frozenset_const():
     def mask_mod(q_idx, kv_idx):
         return q_idx in {"a", "b", "c", "d"} or q_idx >= kv_idx
@@ -129,6 +137,8 @@ _FACTORIES = {
     "exec_lambda": lambda: make_exec_helper(2, kind="lambda"),
     "wraps_decorator": lambda: make_module_lambda_closure(add_offset(2)(module_helper)),
     "frozenset_const": make_frozenset_const,
+    "named_helper": lambda: make_module_lambda_closure(module_helper),
+    "function_default": make_function_default,
 }
 
 
@@ -453,6 +463,29 @@ class TestHashCallableCapturedFunctions:
         )
         # the bare module-level helper keeps its name key, distinct from any wrapper
         assert h2 != hash_callable(make_module_lambda_closure(module_helper), set_cute_hash=False)
+
+    def test_named_helper_code_change_changes_key(self):
+        # A module-level helper is found by name, but its code can change under that name (an
+        # edited or upgraded package): the persistent cache must not return the old kernel.
+        mod = types.ModuleType("_hash_callable_external")
+        sys.modules[mod.__name__] = mod
+        try:
+
+            def define(cutoff):
+                exec(f"def helper(k):\n    return k < {cutoff}\n", mod.__dict__)
+
+            define(128)
+            h128 = hash_callable(make_module_lambda_closure(mod.helper), set_cute_hash=False)
+            define(128)
+            assert h128 == hash_callable(
+                make_module_lambda_closure(mod.helper), set_cute_hash=False
+            )
+            define(256)
+            assert h128 != hash_callable(
+                make_module_lambda_closure(mod.helper), set_cute_hash=False
+            )
+        finally:
+            del sys.modules[mod.__name__]
 
     def test_key_survives_a_trace_replacing_code(self):
         # Tracing a @cute.jit helper swaps its __code__ for the preprocessed code and keeps the
