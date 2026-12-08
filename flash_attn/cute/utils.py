@@ -214,16 +214,29 @@ def _closure_value_key(value, seen: frozenset) -> str:
             except ValueError:  # a cell not yet assigned
                 hasher.update(b"cell:empty")
         for attr in ("__defaults__", "__kwdefaults__"):
-            hasher.update(f"{attr}={getattr(value, attr, None)!r}".encode())
+            values = getattr(value, attr, None)
+            if values is not None:
+                hasher.update(f"{attr}={_defaults_key(values, inner)}".encode())
         return f"wrapper:{hasher.hexdigest()}"
     if isinstance(base, types.FunctionType):
-        if _named_by_module(base):
-            return f"fn:{base.__module__}.{base.__qualname__}"
-        # nested functions, lambdas, exec-generated helpers: no name tells them apart
         if id(base) in seen:
             return f"fn:cycle:{base.__qualname__}"
-        return f"fn:{hash_callable(value, set_cute_hash=False, _seen=seen)}"
+        # Key by code and captures. A module-level name alone is not enough: the disk cache
+        # outlives the process, and the helper's code can change under the same name.
+        code_key = hash_callable(value, set_cute_hash=False, _seen=seen)
+        if _named_by_module(base):
+            return f"fn:{base.__module__}.{base.__qualname__}:{code_key}"
+        # nested functions, lambdas, exec-generated helpers: no name tells them apart
+        return f"fn:{code_key}"
     return repr(value)
+
+
+def _defaults_key(values, seen: frozenset) -> str:
+    """Process-independent key for __defaults__ / __kwdefaults__: each value as a captured
+    value, so a default that is a function or class does not put its address in the key."""
+    if isinstance(values, dict):
+        return ",".join(f"{k}={_closure_value_key(v, seen)}" for k, v in sorted(values.items()))
+    return ",".join(_closure_value_key(v, seen) for v in values)
 
 
 def _named_by_module(func: types.FunctionType) -> bool:
@@ -268,7 +281,7 @@ def _compute_base_hash(func: Callable, _seen: frozenset = frozenset()) -> str:
         values = getattr(func, attr, None)
         if values is not None:
             hasher.update(attr.encode())
-            hasher.update(repr(values).encode())
+            hasher.update(_defaults_key(values, seen).encode())
 
     return hasher.hexdigest()
 
