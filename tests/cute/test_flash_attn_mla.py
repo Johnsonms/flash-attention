@@ -1355,6 +1355,102 @@ def test_flash_attn_mla_paged_varlen_empty(route, page_size, num_splits, monkeyp
     torch.testing.assert_close(out_clean, out_dense.flatten(0, 1), atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("num_splits", [1, 0])
+@pytest.mark.parametrize(
+    "route",
+    [
+        ("1cta_kb64", "1", 16, 1, 64),
+        ("1cta_kb64", "1", 16, 1, 128),
+        ("1cta_kb64", "1", 16, 1, 192),  # a page of three 64-row blocks
+        ("1cta_kb64", "1", 16, 1, 256),  # a page of four 64-row blocks
+        ("1cta_kb64", "1", 64, 1, 256),
+        ("1cta", "1", 128, 1, 128),       # 128-key mainloop
+        ("1cta", "1", 16, 2, 128),        # 128-key mainloop, packed spec-decode rows
+        ("2cta", "0", 16, 1, 128),
+        ("2cta", "0", 128, 1, 128),
+    ],
+    ids=lambda r: f"{r[0]}-h{r[2]}-sq{r[3]}-page{r[4]}",
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_paged_tail_persistent(route, num_splits, monkeypatch):
+    """A persistent (CLC) CTA keeps one V descriptor copy across its tiles and rewrites its
+    page-rows extent only when a tile's last page is partial with a different used-row count.
+    Run every TMA-page route under CLC with 4 x SMs batch entries, so CTAs run several tiles
+    each, over a shuffled mix of partial, full and differently sized partial last pages (pages
+    up to 256 rows, i.e. tails in every 64-row block of a kb64 page). Every row a sequence does
+    not use, in its last page or in an unused page, is NaN. The output and LSE must be bitwise
+    equal to the zero-padded run, and that run bitwise equal to the same cache viewed as 16-row
+    pages, which load by cp.async and so do not depend on the descriptor: no valid row is
+    zeroed by a stale (smaller) extent, and no NaN row is admitted by a stale (larger) one."""
+    from dataclasses import replace
+    from unittest import mock
+
+    import flash_attn.cute.interface as fa_interface
+
+    if not IS_SM100:
+        pytest.skip()
+    kernel, flag, h, s_q, page_size = route
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", flag)
+    device, dtype = "cuda", torch.bfloat16
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    b, pages_per = 4 * num_sms, 5
+    p = page_size
+    rng = random.Random(0)
+    # partial, full, then differently sized partial pages first; tails in each 64-row block
+    k_lens = [p + 5, 2 * p, p + 70, 1, p - 1, 3 * p, 2 * p + 1, 4 * p - 1, p + p // 2 + 3,
+              p + 3 * p // 4 + 1]
+    # then every third entry ends on a full page, the others at a random row
+    k_lens += [
+        p * rng.randint(1, pages_per - 1) if i % 3 == 0 else rng.randint(1, pages_per * p - 1)
+        for i in range(b - len(k_lens))
+    ]
+    num_pages = b * pages_per
+    torch.random.manual_seed(0)
+    k = torch.randn(num_pages, p, 1, 64, device=device, dtype=dtype) * 0.5
+    v = torch.randn(num_pages, p, 1, 512, device=device, dtype=dtype) * 0.5
+    page_table = torch.randperm(num_pages, device=device).to(torch.int32).view(b, pages_per)
+    q = torch.randn(b, s_q, h, 64, device=device, dtype=dtype) * 0.5
+    qv = torch.randn(b, s_q, h, 512, device=device, dtype=dtype) * 0.5
+    seqused_k = torch.tensor(k_lens, device=device, dtype=torch.int32)
+    # rows of each physical page that hold a used token
+    token = torch.arange(pages_per * p, device=device).view(1, pages_per, p)
+    used = torch.empty(num_pages, p, dtype=torch.bool, device=device)
+    used[page_table.flatten().long()] = (token < seqused_k.view(b, 1, 1)).flatten(0, 1)
+    unused = ~used.view(num_pages, p, 1, 1)
+    k_clean, v_clean = k.masked_fill(unused, 0), v.masked_fill(unused, 0)
+    k_nan, v_nan = k.masked_fill(unused, float("nan")), v.masked_fill(unused, float("nan"))
+    # the same cache as 16-row pages (cp.async gather)
+    sub = p // 16
+    page_table_16 = (
+        page_table.unsqueeze(-1) * sub + torch.arange(sub, device=device, dtype=torch.int32)
+    ).view(b, pages_per * sub)
+
+    selected, select = [], fa_interface.select_mla_fwd_config
+
+    def capture(inputs):
+        selected.append(replace(select(inputs), use_clc_scheduler=True))
+        return selected[-1]
+
+    def run(k_cache, v_cache, pt):
+        with mock.patch.object(fa_interface, "select_mla_fwd_config", capture):
+            return _flash_attn_fwd(
+                q, k_cache, v_cache, qv=qv, page_table=pt, seqused_k=seqused_k,
+                causal=True, num_splits=num_splits, return_lse=True,
+            )[:2]
+
+    out_clean, lse_clean = run(k_clean, v_clean, page_table)
+    out_nan, lse_nan = run(k_nan, v_nan, page_table)
+    out_16, lse_16 = run(k_clean.view(-1, 16, 1, 64), v_clean.view(-1, 16, 1, 512), page_table_16)
+    assert all(c.kernel == kernel and c.use_clc_scheduler for c in selected), selected
+    if is_fake_mode():
+        return
+    assert torch.isfinite(out_nan).all(), (~torch.isfinite(out_nan)).float().mean()
+    assert torch.equal(out_nan, out_clean), (out_nan - out_clean).abs().max()
+    assert torch.equal(lse_nan, lse_clean)
+    assert torch.equal(out_clean, out_16), (out_clean - out_16).abs().max()
+    assert torch.equal(lse_clean, lse_16)
+
+
 def rect_topk_indices(batch_size, seqlen_q, seqlen_k, topk_len, causal, device, *,
                       fill_frac=1.0, shuffle_slots=True, oob_frac=0.0, seed=0):
     """Top-k index lists for rectangular (s_q != s_k) sparse attention tests.
