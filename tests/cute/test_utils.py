@@ -662,6 +662,72 @@ class TestHashCallableCapturedFunctions:
             make(2), set_cute_hash=False
         )
 
+    def test_constant_globals_in_nested_code_change_key(self):
+        # The global is read by a code object nested in the helper (a lambda, a generator
+        # expression), not by the helper's own code.
+        for body in ("(lambda y: y + LIMIT)(x)", "sum(LIMIT for _ in range(x))"):
+
+            def make(limit):
+                namespace = {"LIMIT": limit}
+                exec(f"def helper(x):\n    return {body}\n", namespace)
+                return make_module_lambda_closure(namespace["helper"])
+
+            assert hash_callable(make(1), set_cute_hash=False) == hash_callable(
+                make(1), set_cute_hash=False
+            ), body
+            assert hash_callable(make(1), set_cute_hash=False) != hash_callable(
+                make(2), set_cute_hash=False
+            ), body
+
+    def test_constant_globals_in_decorator_wrapper_change_key(self):
+        # A functools.wraps wrapper (generated in its own namespace) reading a global constant.
+        def make(limit):
+            namespace = {"LIMIT": limit}
+            exec(
+                "import functools\n"
+                "def deco(fn):\n"
+                "    @functools.wraps(fn)\n"
+                "    def wrapper(x):\n"
+                "        return fn(x) + LIMIT\n"
+                "    return wrapper\n",
+                namespace,
+            )
+            return make_module_lambda_closure(namespace["deco"](module_helper))
+
+        assert hash_callable(make(1), set_cute_hash=False) == hash_callable(
+            make(1), set_cute_hash=False
+        )
+        assert hash_callable(make(1), set_cute_hash=False) != hash_callable(
+            make(2), set_cute_hash=False
+        )
+
+    def test_constant_global_subclass_is_keyed_by_value(self):
+        # An int subclass whose repr holds its address must not make the key process-dependent:
+        # only exact built-in constants are keyed by value, anything else by name.
+        class Limit(int):
+            __repr__ = object.__repr__
+
+        def make(limit):
+            namespace = {"LIMIT": limit}
+            exec("def helper(x):\n    return x + LIMIT\n", namespace)
+            return make_module_lambda_closure(namespace["helper"])
+
+        assert hash_callable(make(Limit(1)), set_cute_hash=False) == hash_callable(
+            make(Limit(1)), set_cute_hash=False
+        )
+
+    def test_huge_int_global_does_not_raise(self):
+        # co_names holds attribute names too: obj.limit puts "limit" there, and an unrelated
+        # global limit = 10**5000 must not hit the int-to-str digit limit.
+        def make(limit):
+            namespace = {"limit": limit, "obj": types.SimpleNamespace(limit=1)}
+            exec("def helper(x):\n    return x + obj.limit\n", namespace)
+            return make_module_lambda_closure(namespace["helper"])
+
+        h = hash_callable(make(10**5000), set_cute_hash=False)
+        assert h == hash_callable(make(10**5000), set_cute_hash=False)
+        assert h != hash_callable(make(10**5000 + 1), set_cute_hash=False)
+
     def test_key_survives_a_trace_replacing_code(self):
         # Tracing a @cute.jit helper swaps its __code__ for the preprocessed code and keeps the
         # original in _original_code; the key must follow the original.
