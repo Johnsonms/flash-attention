@@ -4544,17 +4544,26 @@ def _get_scheduler_metadata(
     needs_prepare_kernel = is_split_kv or causal or sort
 
     if needs_prepare_kernel:
-        num_m_blocks = torch.empty(num_batch, dtype=torch.int32, device=device)
-        num_splits_dynamic = torch.empty(num_batch, dtype=torch.int32, device=device)
-        virtual_batch_idx = (
-            torch.empty(num_batch, dtype=torch.int32, device=device) if sort else None
+        # One allocation, sliced into the per-batch int32 buffers (each slot rounded up to 16
+        # bytes, so every slice keeps a 16-byte aligned start) and the semaphore: one
+        # torch.empty per call instead of up to five. The prepare kernel writes them all.
+        slot = (num_batch + 3) // 4 * 4
+        n_slots = 2 + int(sort) + int(causal)
+        meta = torch.empty(
+            n_slots * slot + (0 if use_clc_scheduler else 4), dtype=torch.int32, device=device
         )
-        num_nheads_in_l2 = (
-            torch.empty(num_batch, dtype=torch.int32, device=device) if causal else None
-        )
-        tile_count_semaphore = (
-            torch.empty(1, dtype=torch.int32, device=device) if not use_clc_scheduler else None
-        )
+        num_m_blocks = meta[:num_batch]
+        num_splits_dynamic = meta[slot:slot + num_batch]
+        offset = 2 * slot
+        virtual_batch_idx = None
+        if sort:
+            virtual_batch_idx = meta[offset:offset + num_batch]
+            offset += slot
+        num_nheads_in_l2 = None
+        if causal:
+            num_nheads_in_l2 = meta[offset:offset + num_batch]
+            offset += slot
+        tile_count_semaphore = None if use_clc_scheduler else meta[offset:offset + 1]
 
         num_warps = min((num_batch + 30) // 31, 32)
         num_warps = 1 << (num_warps - 1).bit_length()
