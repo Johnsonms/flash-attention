@@ -187,14 +187,15 @@ def _source_code(func) -> Optional[types.CodeType]:
     return code if isinstance(code, types.CodeType) else None
 
 
-def _closure_value_key(value, seen: frozenset) -> str:
+def _closure_value_key(value, seen: tuple) -> str:
     """Process-independent key for a captured value. The repr of a function, class or module
     holds its address, which would make the compile key (and the disk cache entry) differ in
     every process: name module-level ones, and hash nested, lambda, exec-generated and decorator
     wrapper functions by their code and captures.
-    seen holds the ids of the functions being hashed further up: a captured function that is
-    one of them (a self- or mutually recursive helper) gets a stable placeholder instead of a
-    hash, which would recurse forever."""
+    seen is the path of ids of the functions being hashed further up, root first: a captured
+    function on it (a self- or mutually recursive helper) gets a placeholder naming its position
+    on the path instead of a hash, which would recurse forever. The position, not the name, so
+    two cycles that close on different ancestors of the same name differ."""
     if isinstance(value, types.ModuleType):
         # The file tells apart same-named modules of two installs sharing one cache.
         return f"module:{value.__name__}:{getattr(value, '__file__', None)}"
@@ -205,8 +206,8 @@ def _closure_value_key(value, seen: frozenset) -> str:
         # A decorator's wrapper (functools.wraps copies the wrapped name): key the wrapper's own
         # code and captures too, so deco(2)(helper) and deco(3)(helper) differ.
         if id(value) in seen:
-            return f"fn:cycle:{value.__qualname__}"
-        inner = seen | {id(value)}
+            return f"fn:cycle:{seen.index(id(value))}"
+        inner = seen + (id(value),)
         hasher = hashlib.sha256(_code_key(_source_code(value)))
         hasher.update(_closure_value_key(base, inner).encode())
         for cell in value.__closure__ or ():
@@ -221,7 +222,7 @@ def _closure_value_key(value, seen: frozenset) -> str:
         return f"wrapper:{hasher.hexdigest()}"
     if isinstance(base, types.FunctionType):
         if id(base) in seen:
-            return f"fn:cycle:{base.__qualname__}"
+            return f"fn:cycle:{seen.index(id(base))}"
         # Key by code and captures. A module-level name alone is not enough: the disk cache
         # outlives the process, and the helper's code can change under the same name.
         code_key = hash_callable(value, set_cute_hash=False, _seen=seen, _use_memo=False)
@@ -237,7 +238,7 @@ def _frame(text: str) -> str:
     return f"{len(text)}:{text}"
 
 
-def _defaults_key(values, seen: frozenset) -> str:
+def _defaults_key(values, seen: tuple) -> str:
     """Process-independent key for __defaults__ / __kwdefaults__: each value as a captured
     value, so a default that is a function or class does not put its address in the key."""
     if isinstance(values, dict):
@@ -259,9 +260,9 @@ def _named_by_module(func: types.FunctionType) -> bool:
     return obj is func or getattr(obj, "__wrapped__", None) is func
 
 
-def _compute_base_hash(func: Callable, _seen: frozenset = frozenset()) -> str:
+def _compute_base_hash(func: Callable, _seen: tuple = ()) -> str:
     """Compute a hash from callable code and captured compile-time values."""
-    seen = _seen | {id(func)}
+    seen = _seen + (id(func),)
     code = _source_code(func)
     try:
         data = inspect.getsource(code if code is not None else func).encode()
@@ -298,7 +299,7 @@ def hash_callable(
     func: Callable,
     mixer_attrs: Tuple[str] = _MIXER_ATTRS,
     set_cute_hash: bool = True,
-    _seen: frozenset = frozenset(),
+    _seen: tuple = (),
     _use_memo: bool = True,
 ) -> str:
     """Hash a callable based on its code and captured compile-time values.
@@ -306,7 +307,7 @@ def hash_callable(
     attribute, that value is returned immediately as the base hash, then
     metadata dunders are mixed in to produce the final dict-key hash.
     set_cute_hash: whether or not to set func.__cute_hash__
-    _seen: internal; ids of the functions being hashed by the callers (cycle guard)
+    _seen: internal; path of ids of the functions being hashed by the callers (cycle guard)
     _use_memo: internal; False skips a __cute_hash__ that hash_callable itself memoized (a
         caller-set __cute_hash__ is always used). A nested function's memoized hash was computed
         from another root, where a cycle may have cut it at a different place: reusing it would
@@ -316,7 +317,9 @@ def hash_callable(
     def known_hash(obj):
         if not hasattr(obj, "__cute_hash__"):
             return None
-        if not _use_memo and getattr(obj, "_cute_hash_memoized", False):
+        # hash_callable's own memo: _cute_hash_memoized holds the value it stored, so a
+        # __cute_hash__ the caller set (before or after) is never mistaken for it.
+        if not _use_memo and getattr(obj, "_cute_hash_memoized", None) == obj.__cute_hash__:
             return None
         return obj.__cute_hash__
 
@@ -332,7 +335,7 @@ def hash_callable(
 
             if set_cute_hash:
                 base_func.__cute_hash__ = base_hash
-                base_func._cute_hash_memoized = True
+                base_func._cute_hash_memoized = base_hash
 
     # Mix in mutable metadata dunders
     mixer_values = tuple(getattr(func, attr, None) for attr in mixer_attrs)

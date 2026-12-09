@@ -550,6 +550,55 @@ class TestHashCallableCapturedFunctions:
         finally:
             del sys.modules[mod.__name__]
 
+    def test_cycles_closing_on_different_ancestors_differ(self):
+        # left.helper -> right.helper -> (left | right): both ancestors are named "helper".
+        def build(right_links_to_left):
+            mods = {}
+            for name, step in (("left", 1), ("right", 10)):
+                mod = types.ModuleType(f"_hash_callable_cycle_{name}")
+                exec(
+                    f"def helper(k, link=None):\n    return k + {step}\n", mod.__dict__
+                )
+                sys.modules[mod.__name__] = mod
+                mods[name] = mod
+            left, right = mods["left"].helper, mods["right"].helper
+            left.__defaults__ = (right,)
+            right.__defaults__ = (left if right_links_to_left else right,)
+            return mods, left
+
+        keys = []
+        for right_links_to_left in (True, False):
+            mods, left = build(right_links_to_left)
+            try:
+                keys.append(hash_callable(make_module_lambda_closure(left), set_cute_hash=False))
+            finally:
+                for mod in mods.values():
+                    del sys.modules[mod.__name__]
+        assert keys[0] != keys[1]
+
+    def test_caller_cute_hash_set_after_memo_is_used(self):
+        def build():
+            mod = types.ModuleType("_hash_callable_override")
+            exec("def helper(x):\n    return x\n", mod.__dict__)
+            sys.modules[mod.__name__] = mod
+            return mod
+
+        mod = build()
+        try:
+            plain = hash_callable(make_module_lambda_closure(mod.helper), set_cute_hash=False)
+            mod.helper.__cute_hash__ = "caller"  # override present before any hashing
+            preset = hash_callable(make_module_lambda_closure(mod.helper), set_cute_hash=False)
+        finally:
+            del sys.modules[mod.__name__]
+        mod = build()
+        try:
+            hash_callable(mod.helper)  # memoizes the computed hash first
+            mod.helper.__cute_hash__ = "caller"  # then the caller overrides it
+            later = hash_callable(make_module_lambda_closure(mod.helper), set_cute_hash=False)
+        finally:
+            del sys.modules[mod.__name__]
+        assert preset == later != plain
+
     def test_key_survives_a_trace_replacing_code(self):
         # Tracing a @cute.jit helper swaps its __code__ for the preprocessed code and keeps the
         # original in _original_code; the key must follow the original.
