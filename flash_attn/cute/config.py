@@ -1729,6 +1729,8 @@ def needs_split_metadata(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
     return (
         config.num_splits > 1
         and inputs.is_varlen_q
+        # SM90 SplitKV uses a static split count (no per-sequence split metadata).
+        and inputs.device_capacity != 9
         and not inputs.has_caller_scheduler_metadata
         and not inputs.disable_scheduler_metadata
     )
@@ -2229,6 +2231,14 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
+        if capacity == 9:
+            # SM90 implements SplitKV (fp32 partials + the shared combine kernel).
+            neutral = {k: v for k, v in neutral.items() if k != "num_splits"}
+            if config.num_splits > 1:
+                if inputs.use_block_sparsity:
+                    raise ValueError("SM90 SplitKV does not support block sparsity")
+                if inputs.seqlen_k_per_split is not None:
+                    raise ValueError("SM90 SplitKV does not support seqlen_k_per_split")
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
             raise ValueError(
