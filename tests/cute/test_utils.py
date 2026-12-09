@@ -576,6 +576,39 @@ class TestHashCallableCapturedFunctions:
                     del sys.modules[mod.__name__]
         assert keys[0] != keys[1]
 
+    def test_closure_parts_do_not_run_into_each_other(self):
+        # A leaf whose closure holds (back edge, integer): "fn:cycle:1" + "12" must not match
+        # "fn:cycle:11" + "2". Build a chain mask -> f1 -> ... -> f11 -> leaf.
+        def chain(back_position, number):
+            def link():
+                nxt = None
+
+                def f(x):
+                    return nxt(x)
+
+                return f
+
+            def make_leaf():
+                a_back = None
+                b_number = number
+
+                def leaf(x):
+                    return a_back(x) + b_number
+
+                return leaf
+
+            fs = [link() for _ in range(11)]
+            leaf = make_leaf()
+            for f, nxt in zip(fs, fs[1:] + [leaf]):
+                f.__closure__[0].cell_contents = nxt
+            assert leaf.__code__.co_freevars == ("a_back", "b_number")
+            leaf.__closure__[0].cell_contents = fs[back_position - 1]
+            return make_module_lambda_closure(fs[0])
+
+        assert hash_callable(chain(1, 12), set_cute_hash=False) != hash_callable(
+            chain(11, 2), set_cute_hash=False
+        )
+
     def test_caller_cute_hash_set_after_memo_is_used(self):
         def build():
             mod = types.ModuleType("_hash_callable_override")

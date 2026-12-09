@@ -209,12 +209,12 @@ def _closure_value_key(value, seen: tuple) -> str:
             return f"fn:cycle:{seen.index(id(value))}"
         inner = seen + (id(value),)
         hasher = hashlib.sha256(_code_key(_source_code(value)))
-        hasher.update(_closure_value_key(base, inner).encode())
+        hasher.update(_frame(_closure_value_key(base, inner)).encode())
         for cell in value.__closure__ or ():
             try:
-                hasher.update(_closure_value_key(cell.cell_contents, inner).encode())
+                hasher.update(_frame(_closure_value_key(cell.cell_contents, inner)).encode())
             except ValueError:  # a cell not yet assigned
-                hasher.update(b"cell:empty")
+                hasher.update(_frame("cell:empty").encode())
         for attr in ("__defaults__", "__kwdefaults__"):
             values = getattr(value, attr, None)
             if values is not None:
@@ -279,9 +279,10 @@ def _compute_base_hash(func: Callable, _seen: tuple = ()) -> str:
             try:
                 contents = cell.cell_contents
             except ValueError:  # a cell not yet assigned
-                hasher.update(b"cell:empty")
+                hasher.update(_frame("cell:empty").encode())
                 continue
-            hasher.update(_closure_value_key(contents, seen).encode())
+            # Framed: unframed parts can run into each other ("fn:cycle:1" + "12").
+            hasher.update(_frame(_closure_value_key(contents, seen)).encode())
 
     # Factory-generated score/mask modifiers often capture specialization values
     # as defaults instead of closure cells. Those values affect generated code and
@@ -318,7 +319,8 @@ def hash_callable(
         if not hasattr(obj, "__cute_hash__"):
             return None
         # hash_callable's own memo: _cute_hash_memoized holds the value it stored, so a
-        # __cute_hash__ the caller set (before or after) is never mistaken for it.
+        # __cute_hash__ the caller set (before or after) is not mistaken for it. A caller that
+        # assigns exactly the generated value is treated as not overriding (no effect).
         if not _use_memo and getattr(obj, "_cute_hash_memoized", None) == obj.__cute_hash__:
             return None
         return obj.__cute_hash__
