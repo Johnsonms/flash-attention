@@ -1881,8 +1881,16 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif device_capacity == 9 and inputs.mxfp8_path is None:
+        # SM90 SplitKV: the occupancy rule below picked the fastest measured split count on
+        # the decode shapes swept (hd128/hd256, b1/b8, 8K context, 1.2-9x over unsplit).
+        num_splits = (
+            1
+            if inputs.use_block_sparsity or inputs.seqlen_k_per_split is not None
+            else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
+        )
     elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
+        # Only SM90 and SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
