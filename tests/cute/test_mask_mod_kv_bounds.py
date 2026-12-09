@@ -1,5 +1,7 @@
 """A mask_mod's __kv_bounds__ lets the forward skip KV blocks it masks entirely."""
 
+import os
+
 import pytest
 import torch
 
@@ -8,9 +10,16 @@ import cutlass.cute as cute
 from cutlass import Int32
 
 from flash_attn.cute.interface import flash_attn_varlen_func
-from flash_attn.cute.utils import scalar_to_ssa, ssa_to_scalar
+from flash_attn.cute.utils import hash_callable, scalar_to_ssa, ssa_to_scalar
 
 HAS_KV_BOUNDS = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10)
+# The GPU tests check data while building inputs, so they do not support the FakeTensorMode
+# compile pass; they compile in the execution pass instead.
+USE_FAKE_TENSOR = int(os.getenv("FLASH_ATTENTION_FAKE_TENSOR", "0")) == 1
+needs_kv_bounds = pytest.mark.skipif(
+    not HAS_KV_BOUNDS or USE_FAKE_TENSOR,
+    reason="__kv_bounds__ is used by the SM90 and SM100 forward; needs real tensors",
+)
 
 
 def make_prefix_window_mask(window: int, with_bounds: bool, record_visits: bool = False):
@@ -110,7 +119,7 @@ CASES = [
 ]
 
 
-@pytest.mark.skipif(not HAS_KV_BOUNDS, reason="__kv_bounds__ is used by the SM90 and SM100 forward")
+@needs_kv_bounds
 @pytest.mark.parametrize("seqs", CASES)
 def test_kv_bounds_matches_reference_and_unbounded(seqs):
     q, k, v, page_table, cu_q, seqused_k, ranges, window = make_inputs(seqs)
@@ -132,7 +141,7 @@ def test_kv_bounds_matches_reference_and_unbounded(seqs):
     torch.testing.assert_close(out, out_unbounded, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not HAS_KV_BOUNDS, reason="__kv_bounds__ is used by the SM90 and SM100 forward")
+@needs_kv_bounds
 def test_kv_bounds_skips_blocks():
     seqs = [(4096, 4096, [(300, 555)])]
     q, k, v, page_table, cu_q, seqused_k, ranges, window = make_inputs(seqs)
@@ -162,3 +171,80 @@ def test_kv_bounds_skips_blocks():
     in_window = (block_start <= rows) & (rows - (block_start + 127) < window)
     in_range = (block_start <= ranges[:, 1:]) & (block_start + 127 >= ranges[:, :1])
     assert not ((in_window | in_range) & (visited[True] == 0)).any()
+
+
+def make_empty_rows_mask(cut: int, with_bounds: bool):
+    """Causal, and query rows before `cut` keep no key at all. Tiles whose rows all lie before
+    `cut` get the empty bound (0, 0)."""
+
+    @cute.jit
+    def mask_mod(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+        q_abs = q_idx + scalar_to_ssa(seqlen_info.seqlen_k - seqlen_info.seqlen_q, Int32)
+        return (q_idx >= scalar_to_ssa(Int32(cut), Int32)) & (kv_idx <= q_abs)
+
+    @cute.jit
+    def kv_bounds(q_idx_min, q_idx_max, seqlen_info, aux_tensors):
+        hi = q_idx_max + seqlen_info.seqlen_k - seqlen_info.seqlen_q
+        if q_idx_max <= Int32(cut):
+            hi = Int32(0)
+        return Int32(0), hi
+
+    mask_mod.__vec_size__ = 1
+    if with_bounds:
+        mask_mod.__kv_bounds__ = kv_bounds
+    return mask_mod
+
+
+@needs_kv_bounds
+@pytest.mark.parametrize("num_splits", [1, 3])
+@pytest.mark.parametrize("page", [64, 128, None])
+def test_empty_kv_bounds(page, num_splits):
+    # (0, 0) for whole tiles: the output and LSE equal the unbounded mask's (rows before the
+    # cut: output 0, LSE -inf), paged (page smaller than and equal to the KV tile) and not.
+    torch.manual_seed(0)
+    dev, heads_q, heads_kv, d, cut = "cuda", 16, 8, 128, 300
+    seqlen_q, seqlen_k = [1024, 700], [1024, 1500]
+    cu_q = torch.tensor([0] + seqlen_q, device=dev).cumsum(0).int()
+    q = torch.randn(cu_q[-1].item(), heads_q, d, device=dev, dtype=torch.bfloat16)
+    kv_args = dict(cu_seqlens_q=cu_q, max_seqlen_q=max(seqlen_q), num_splits=num_splits)
+    if page is None:
+        cu_k = torch.tensor([0] + seqlen_k, device=dev).cumsum(0).int()
+        k = torch.randn(cu_k[-1].item(), heads_kv, d, device=dev, dtype=torch.bfloat16)
+        kv_args.update(cu_seqlens_k=cu_k, max_seqlen_k=max(seqlen_k))
+    else:
+        pages_per_seq = (max(seqlen_k) + page - 1) // page
+        num_pages = len(seqlen_k) * pages_per_seq
+        page_table = torch.randperm(num_pages, device=dev).view(len(seqlen_k), -1).int()
+        k = torch.randn(num_pages, page, heads_kv, d, device=dev, dtype=torch.bfloat16)
+        kv_args.update(
+            seqused_k=torch.tensor(seqlen_k, device=dev, dtype=torch.int32),
+            page_table=page_table,
+        )
+    v = torch.randn_like(k)
+    out, lse = flash_attn_varlen_func(
+        q, k, v, mask_mod=make_empty_rows_mask(cut, True), return_lse=True, **kv_args
+    )
+    out_ref, lse_ref = flash_attn_varlen_func(
+        q, k, v, mask_mod=make_empty_rows_mask(cut, False), return_lse=True, **kv_args
+    )
+    torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
+    torch.testing.assert_close(lse, lse_ref, atol=0, rtol=0)
+    for b in range(len(seqlen_q)):
+        rows = slice(cu_q[b].item(), cu_q[b].item() + cut)
+        assert (out[rows] == 0).all()
+        # varlen LSE is (heads, total_q) or (total_q, heads), depending on the kernel
+        lse_rows = lse[:, rows] if lse.shape[-1] == q.shape[0] else lse[rows]
+        assert torch.isneginf(lse_rows).all()
+    assert torch.isfinite(out).all()
+
+
+def test_same_line_kv_bounds_give_different_keys():
+    # Two bounds callbacks on one source line must not share a compiled kernel: reusing the
+    # narrower one's kernel for the wider bound would skip blocks holding kept keys.
+    narrow, wide = (lambda *args: (0, 128)), (lambda *args: (0, 256))  # noqa: E731
+    keys = []
+    for bounds in (narrow, wide):
+        mask_mod = make_prefix_window_mask(1024, with_bounds=False)
+        mask_mod.__kv_bounds__ = bounds
+        keys.append(hash_callable(mask_mod))
+    assert keys[0] != keys[1]
