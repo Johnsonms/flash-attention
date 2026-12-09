@@ -13,6 +13,8 @@ env:
   # dq_dqv + dk); without them CI runs no MLA test at all. We cover the distinct backward
   # paths: sparse (kv_sparsity=True) non-causal + causal, dense (kv_sparsity=False), and
   # shared_kv=True. (deterministic/hdim/mha_type are single-valued for this test.)
+  # test_utils / test_cache_utils select every test of those two files (compile-key and
+  # compile-cache unit tests, CPU only, a few seconds).
   FA4_TEST_FILTER: >-
     1024-1024-128-True-0-0.0-False-False-False-mha-dtype0
     or 1024-1024-128-False-0-0.0-False-False-False-mha-dtype0
@@ -32,6 +34,8 @@ env:
     or test_cuda_graph
     or test_varlen_backward_ignores_nan_padded_q_or_do
     or test_backward_seqused_q_ignores_nan_padding
+    or test_utils
+    or test_cache_utils
 
 jobs:
   lint:
