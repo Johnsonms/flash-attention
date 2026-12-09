@@ -632,6 +632,36 @@ class TestHashCallableCapturedFunctions:
             del sys.modules[mod.__name__]
         assert preset == later != plain
 
+    def test_parameter_order_changes_key(self):
+        # Same bytecode, arguments in a different order: q - k vs k - q.
+        ns_ab, ns_ba = {}, {}
+        exec("def helper(a, b):\n    return a - b\n", ns_ab)
+        exec("def helper(b, a):\n    return b - a\n", ns_ba)
+
+        def make(helper):
+            def mask_mod(q_idx, kv_idx):
+                return helper(a=q_idx, b=kv_idx) > 0
+
+            return mask_mod
+
+        assert hash_callable(make(ns_ab["helper"]), set_cute_hash=False) != hash_callable(
+            make(ns_ba["helper"]), set_cute_hash=False
+        )
+
+    def test_constant_globals_change_key(self):
+        # An exec-generated helper reading a global constant: LIMIT 1 vs 2.
+        def make(limit):
+            namespace = {"LIMIT": limit}
+            exec("def helper(x):\n    return x + LIMIT\n", namespace)
+            return make_module_lambda_closure(namespace["helper"])
+
+        assert hash_callable(make(1), set_cute_hash=False) == hash_callable(
+            make(1), set_cute_hash=False
+        )
+        assert hash_callable(make(1), set_cute_hash=False) != hash_callable(
+            make(2), set_cute_hash=False
+        )
+
     def test_key_survives_a_trace_replacing_code(self):
         # Tracing a @cute.jit helper swaps its __code__ for the preprocessed code and keeps the
         # original in _original_code; the key must follow the original.

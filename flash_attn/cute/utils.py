@@ -174,7 +174,32 @@ def _code_key(code: types.CodeType) -> bytes:
     hasher = hashlib.sha256(code.co_code)
     hasher.update(b"consts(" + b",".join(_const_key(c) for c in code.co_consts) + b")")
     hasher.update(f"names={code.co_names!r}".encode())
+    # The bytecode refers to arguments and cells by index: (a, b) and (b, a) with the same body
+    # compute different things.
+    hasher.update(
+        f"vars={code.co_varnames!r};free={code.co_freevars!r};"
+        f"args={code.co_argcount},{code.co_posonlyargcount},{code.co_kwonlyargcount};"
+        f"flags={code.co_flags}".encode()
+    )
     return hasher.hexdigest().encode()
+
+
+def _is_plain_constant(value) -> bool:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    return isinstance(value, tuple) and all(_is_plain_constant(v) for v in value)
+
+
+def _globals_key(func, code: types.CodeType) -> bytes:
+    """Values of the plain-constant globals the code reads (x + LIMIT with LIMIT 1 vs 2). Other
+    globals (modules, functions, classes) are keyed by name only, as before."""
+    namespace = getattr(func, "__globals__", None) or {}
+    parts = [
+        f"{name}={namespace[name]!r}"
+        for name in code.co_names
+        if name in namespace and _is_plain_constant(namespace[name])
+    ]
+    return ("globals(" + ";".join(parts) + ")").encode()
 
 
 def _source_code(func) -> Optional[types.CodeType]:
@@ -273,6 +298,7 @@ def _compute_base_hash(func: Callable, _seen: tuple = ()) -> str:
     if code is not None:
         # The source misses what tells same-line lambdas apart, and exec-generated code has none.
         hasher.update(_code_key(code))
+        hasher.update(_globals_key(func, code))
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
         for cell in func.__closure__:
