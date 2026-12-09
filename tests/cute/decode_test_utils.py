@@ -176,7 +176,7 @@ def decode_reference(
     out_pt, _ = attention_ref(q.to(v.dtype), k, v, upcast=False, **kwargs)
     if learnable_sink is not None:
         # attention_ref's sink path gives NaN for a fully masked row whose sink is -inf.
-        lse = lse.nan_to_num(nan=-math.inf)
+        lse = torch.where(lse.isnan(), -math.inf, lse)
     empty = torch.isneginf(lse).transpose(1, 2)[..., None]  # (batch, 1, heads, 1)
     return DecodeReference(
         out.masked_fill(empty, 0.0), lse, out_pt.masked_fill(empty, 0.0)
