@@ -51,6 +51,10 @@ def decode(**changes) -> FwdHeuristicInputs:
          "batch_size": 32, "total_q": 32, "max_seqlen_k": 1024},
         {"causal": True, "local": True, "window_size_left": 31, "window_size_right": 0,
          "has_score_mod": True, "has_mask_mod": True, "pack_gqa": True, "disable_2cta": True},
+        # gpt-oss decode: per-head sinks, sliding window, hd64, 128-token pages, varlen Q.
+        {**_VARLEN_PAGED, "has_learnable_sink": True},
+        {"has_learnable_sink": True, "head_dim": 64, "head_dim_v": 64, "num_heads": 64,
+         "num_heads_kv": 8, "local": True, "window_size_left": 511, "window_size_right": 0},
     ],
 )
 def test_admitted_decode_selects_swapab(changes):
@@ -71,7 +75,6 @@ def test_admitted_decode_selects_swapab(changes):
 _UNSUPPORTED = [
     ({"has_cu_seqlens_k": True}, "cu_seqlens_k"),
     ({"has_seqused_q": True}, "seqused_q"),
-    ({"has_learnable_sink": True}, "learnable_sink"),
     ({"use_block_sparsity": True}, "block_sparse_tensors"),
     ({"has_aux_scalars": True}, "aux_scalars"),
     ({"has_caller_scheduler_metadata": True}, "scheduler_metadata"),
