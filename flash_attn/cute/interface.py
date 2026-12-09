@@ -198,6 +198,16 @@ def _get_fwd_inputs(
     )
 
 
+# Memo of _get_fwd_config's automatic selection (config=None, no MLA, no caller scheduler
+# metadata, no block sparsity). Its result depends only on the host values in the key below: the
+# tensors it receives contribute only whether they are present, and the env knobs it reads are in
+# the key as their current values. FLASH_ATTENTION_FWD_CONFIG_MEMO=0 disables it; =check recomputes
+# every hit and asserts it matches.
+_FWD_CONFIG_MEMO: dict = {}
+_FWD_CONFIG_MEMO_MAX = 4096
+_FWD_CONFIG_MEMO_MODE = os.environ.get("FLASH_ATTENTION_FWD_CONFIG_MEMO", "1")
+
+
 def _get_fwd_config(
     *, config: FwdConfig | MlaFwdConfig | None, pack_gqa: bool | None, arch: int,
     dtype: torch.dtype, num_splits: int, seqlen_q: int | None,
@@ -216,6 +226,59 @@ def _get_fwd_config(
     the tile/MMA requests; _get_fwd_inputs adds the env knobs. mla holds the qv-only facts and
     selects the MLA policy.
     """
+    memo_key = None
+    if (
+        config is None and mla is None and scheduler_metadata is None
+        and block_sparse_tensors is None and _FWD_CONFIG_MEMO_MODE != "0"
+    ):
+        try:
+            memo_key = (
+                arch, dtype, num_splits, pack_gqa, seqlen_q,
+                cu_seqlens_q is not None, cu_seqlens_k is not None,
+                seqused_q is not None, seqused_k is not None,
+                utils._get_disable_2cta_default(is_fwd=True),
+                utils._get_disable_s_ping_pong_default(),
+                os.environ.get("FLASH_ATTENTION_SM100_BACKEND"),
+                tuple(fields.items()),
+            )
+            hit = _FWD_CONFIG_MEMO.get(memo_key)
+        except TypeError:  # an unhashable field value: no memo for this call
+            memo_key = hit = None
+        if hit is not None:
+            if _FWD_CONFIG_MEMO_MODE == "check":
+                fresh = _get_fwd_config_uncached(
+                    config=config, pack_gqa=pack_gqa, arch=arch, dtype=dtype,
+                    num_splits=num_splits, seqlen_q=seqlen_q, cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k, seqused_q=seqused_q, seqused_k=seqused_k,
+                    scheduler_metadata=scheduler_metadata,
+                    block_sparse_tensors=block_sparse_tensors, mla=mla, **fields,
+                )
+                assert fresh == hit, f"fwd config memo mismatch: {fresh} != {hit}"
+            return hit
+    result = _get_fwd_config_uncached(
+        config=config, pack_gqa=pack_gqa, arch=arch, dtype=dtype, num_splits=num_splits,
+        seqlen_q=seqlen_q, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q, seqused_k=seqused_k, scheduler_metadata=scheduler_metadata,
+        block_sparse_tensors=block_sparse_tensors, mla=mla, **fields,
+    )
+    if memo_key is not None:
+        if len(_FWD_CONFIG_MEMO) >= _FWD_CONFIG_MEMO_MAX:
+            _FWD_CONFIG_MEMO.clear()
+        _FWD_CONFIG_MEMO[memo_key] = result
+    return result
+
+
+def _get_fwd_config_uncached(
+    *, config: FwdConfig | MlaFwdConfig | None, pack_gqa: bool | None, arch: int,
+    dtype: torch.dtype, num_splits: int, seqlen_q: int | None,
+    cu_seqlens_q: torch.Tensor | None, cu_seqlens_k: torch.Tensor | None,
+    seqused_q: torch.Tensor | None, seqused_k: torch.Tensor | None,
+    scheduler_metadata: SchedulerMetadataTensorsTorch | None,
+    block_sparse_tensors: BlockSparseTensorsTorch | None,
+    mla: dict[str, bool] | None = None,
+    **fields: int | bool | tuple[int, int] | None,
+) -> tuple[FwdConfig | MlaFwdConfig, FwdHeuristicInputs | MlaFwdHeuristicInputs]:
+    """_get_fwd_config without the memo."""
     sparse_head_dim = 0 if block_sparse_tensors is not None and block_sparse_tensors.cu_total_m_blocks is not None else 1
     inputs = _get_fwd_inputs(
         **fields, device_arch=arch, dtype=dtype, num_splits=num_splits, pack_gqa=pack_gqa,
