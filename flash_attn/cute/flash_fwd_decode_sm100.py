@@ -1594,7 +1594,7 @@ class _SwapABCore:
         mLSE_partial: cute.Tensor | None,
         learnable_sink: cute.Tensor | None = None,
         qhead_per_kvhead: Int32 | None = None,
-        num_heads_kv: Int32 | None = None,
+        sink_num_heads_kv: Int32 | None = None,
     ):
         split_id, bh_idx = block_idx
         lane_owns_head = lane_idx < tile_hq
@@ -1621,10 +1621,8 @@ class _SwapABCore:
                 # scaled log2 units; when the sink exceeds it, rescale the sum and fold the
                 # correction into 1/L so the accumulated O needs no separate rescale.
                 if split_id == 0 and lane_idx < qhead_per_kvhead:
-                    sink_log2 = (
-                        Float32(learnable_sink[(bh_idx % num_heads_kv) * qhead_per_kvhead + lane_idx])
-                        * utils.LOG2_E
-                    )
+                    sink_idx = (bh_idx % sink_num_heads_kv) * qhead_per_kvhead + lane_idx
+                    sink_log2 = Float32(learnable_sink[sink_idx]) * utils.LOG2_E
                     if sink_log2 != -Float32.inf:
                         if row_sum == Float32(0.0) or sink_log2 > row_max_lane:
                             correction = Float32(0.0)
