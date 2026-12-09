@@ -184,22 +184,44 @@ def _code_key(code: types.CodeType) -> bytes:
     return hasher.hexdigest().encode()
 
 
-def _is_plain_constant(value) -> bool:
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return True
-    return isinstance(value, tuple) and all(_is_plain_constant(v) for v in value)
+def _plain_constant_key(value) -> Optional[str]:
+    """Process-independent key for a plain constant (exactly bool / int / float / str / None, or
+    a tuple of these), None for anything else. Exact types: a subclass may have an
+    address-bearing repr. Ints in hex: str() of a huge int hits Python's digit limit."""
+    kind = type(value)
+    if kind is int:
+        return hex(value)
+    if value is None or kind in (bool, float, str):
+        return repr(value)
+    if kind is tuple:
+        items = [_plain_constant_key(v) for v in value]
+        if all(item is not None for item in items):
+            return "(" + ",".join(items) + ",)"
+    return None
+
+
+def _global_names(code: types.CodeType) -> set:
+    """Names code may read as globals: its own co_names and those of the code objects nested in
+    it (lambdas, comprehensions, inner functions), which share the function's globals."""
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _global_names(const)
+    return names
 
 
 def _globals_key(func, code: types.CodeType) -> bytes:
-    """Values of the plain-constant globals the code reads (x + LIMIT with LIMIT 1 vs 2). Other
-    globals (modules, functions, classes) are keyed by name only, as before."""
+    """Values of the plain-constant globals the code (or code nested in it) reads: x + LIMIT
+    with LIMIT 1 vs 2. Other globals (modules, functions, classes) are keyed by name only (the
+    names are in the code key)."""
     namespace = getattr(func, "__globals__", None) or {}
-    parts = [
-        f"{name}={namespace[name]!r}"
-        for name in code.co_names
-        if name in namespace and _is_plain_constant(namespace[name])
-    ]
-    return ("globals(" + ";".join(parts) + ")").encode()
+    parts = []
+    for name in sorted(_global_names(code)):
+        if name in namespace:
+            key = _plain_constant_key(namespace[name])
+            if key is not None:
+                parts.append(_frame(f"{name}={key}"))
+    return ("globals(" + "".join(parts) + ")").encode()
 
 
 def _source_code(func) -> Optional[types.CodeType]:
@@ -233,7 +255,9 @@ def _closure_value_key(value, seen: tuple) -> str:
         if id(value) in seen:
             return f"fn:cycle:{seen.index(id(value))}"
         inner = seen + (id(value),)
-        hasher = hashlib.sha256(_code_key(_source_code(value)))
+        code = _source_code(value)
+        hasher = hashlib.sha256(_code_key(code))
+        hasher.update(_globals_key(value, code))
         hasher.update(_frame(_closure_value_key(base, inner)).encode())
         for cell in value.__closure__ or ():
             try:
