@@ -145,11 +145,12 @@ def test_explicit_swapab_config_for_unsupported_problem_raises(changes, match):
         # A large page table hides the real lengths: its capacity keeps SwapAB.
         ({"batch_size": 256, "total_q": 256, "max_seqlen_k": 512, "seqlen_k_capacity": 262144,
           "has_seqused_k": True, "page_size": 128}, True),
-        # hd64 windows shorter than one 256-token KV block (gpt-oss SWA): up to 2.27x slower.
+        # SM100 hd64 windows shorter than one 256-token KV block (gpt-oss SWA): up to 2.27x slower.
         *(({**_HD64_WINDOW, "window_size_left": left, **extra}, False)
           for left in (0, 127, 255) for extra in ({}, {"has_learnable_sink": True})),
-        # A whole block of window, or hd128, keeps SwapAB.
+        # A whole block of window, hd128, or SM103 (unmeasured) keeps SwapAB.
         ({**_HD64_WINDOW, "window_size_left": 256}, True),
+        ({**_HD64_WINDOW, "window_size_left": 127, "device_arch": 103}, True),
         ({**_HD64_WINDOW, "window_size_left": 127, "head_dim": 128, "head_dim_v": 128}, True),
     ],
 )
