@@ -487,6 +487,69 @@ class TestHashCallableCapturedFunctions:
         finally:
             del sys.modules[mod.__name__]
 
+    def test_defaults_do_not_run_into_each_other(self):
+        class Opaque:
+            def __init__(self, text):
+                self.text = text
+
+            def __repr__(self):
+                return self.text
+
+        def make(*defaults):
+            def mask_mod(q_idx, kv_idx, a=None, b=None):
+                return q_idx >= kv_idx
+
+            mask_mod.__defaults__ = defaults
+            return mask_mod
+
+        assert hash_callable(make(Opaque("config,1"), 2), set_cute_hash=False) != hash_callable(
+            make(Opaque("config"), Opaque("1,2")), set_cute_hash=False
+        )
+
+        def make_kw(**kwdefaults):
+            def mask_mod(q_idx, kv_idx, *, a=None, b=None):
+                return q_idx >= kv_idx
+
+            mask_mod.__kwdefaults__ = kwdefaults
+            return mask_mod
+
+        assert hash_callable(make_kw(a=Opaque("1,b=2")), set_cute_hash=False) != hash_callable(
+            make_kw(a=Opaque("1"), b=2), set_cute_hash=False
+        )
+
+    def test_module_default_keyed_by_file(self):
+        # Same module name from two installs sharing one cache: the file tells them apart.
+        def make(module):
+            def mask_mod(q_idx, kv_idx, helper_module=module):
+                return q_idx < helper_module.cutoff
+
+            return mask_mod
+
+        mod_a, mod_b = types.ModuleType("ext_kernels"), types.ModuleType("ext_kernels")
+        mod_a.__file__, mod_b.__file__ = "/v1/ext_kernels.py", "/v2/ext_kernels.py"
+        assert hash_callable(make(mod_a), set_cute_hash=False) != hash_callable(
+            make(mod_b), set_cute_hash=False
+        )
+
+    def test_key_does_not_depend_on_hash_order(self):
+        # Named helpers that reach each other through defaults: the key of a mask must not
+        # depend on whether one of the helpers was hashed (and memoized) first.
+        mod = types.ModuleType("_hash_callable_order")
+        sys.modules[mod.__name__] = mod
+        try:
+            exec(
+                "def a(x, other=None):\n    return x\n"
+                "def b(x, other=None):\n    return x + 1\n",
+                mod.__dict__,
+            )
+            mod.a.__defaults__ = (mod.b,)
+            mod.b.__defaults__ = (mod.a,)
+            cold = hash_callable(make_module_lambda_closure(mod.b), set_cute_hash=False)
+            hash_callable(mod.a)  # memoizes a.__cute_hash__ from root a
+            assert hash_callable(make_module_lambda_closure(mod.b), set_cute_hash=False) == cold
+        finally:
+            del sys.modules[mod.__name__]
+
     def test_key_survives_a_trace_replacing_code(self):
         # Tracing a @cute.jit helper swaps its __code__ for the preprocessed code and keeps the
         # original in _original_code; the key must follow the original.

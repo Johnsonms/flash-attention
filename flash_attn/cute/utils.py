@@ -196,7 +196,8 @@ def _closure_value_key(value, seen: frozenset) -> str:
     one of them (a self- or mutually recursive helper) gets a stable placeholder instead of a
     hash, which would recurse forever."""
     if isinstance(value, types.ModuleType):
-        return f"module:{value.__name__}"
+        # The file tells apart same-named modules of two installs sharing one cache.
+        return f"module:{value.__name__}:{getattr(value, '__file__', None)}"
     if isinstance(value, type):
         return f"type:{value.__module__}.{value.__qualname__}"
     base = getattr(value, "__wrapped__", value)
@@ -223,7 +224,7 @@ def _closure_value_key(value, seen: frozenset) -> str:
             return f"fn:cycle:{base.__qualname__}"
         # Key by code and captures. A module-level name alone is not enough: the disk cache
         # outlives the process, and the helper's code can change under the same name.
-        code_key = hash_callable(value, set_cute_hash=False, _seen=seen)
+        code_key = hash_callable(value, set_cute_hash=False, _seen=seen, _use_memo=False)
         if _named_by_module(base):
             return f"fn:{base.__module__}.{base.__qualname__}:{code_key}"
         # nested functions, lambdas, exec-generated helpers: no name tells them apart
@@ -231,12 +232,19 @@ def _closure_value_key(value, seen: frozenset) -> str:
     return repr(value)
 
 
+def _frame(text: str) -> str:
+    """Length-prefixed, so joined parts cannot run into each other ("a,1" + "2" vs "a" + "1,2")."""
+    return f"{len(text)}:{text}"
+
+
 def _defaults_key(values, seen: frozenset) -> str:
     """Process-independent key for __defaults__ / __kwdefaults__: each value as a captured
     value, so a default that is a function or class does not put its address in the key."""
     if isinstance(values, dict):
-        return ",".join(f"{k}={_closure_value_key(v, seen)}" for k, v in sorted(values.items()))
-    return ",".join(_closure_value_key(v, seen) for v in values)
+        return "".join(
+            _frame(k) + _frame(_closure_value_key(v, seen)) for k, v in sorted(values.items())
+        )
+    return "".join(_frame(_closure_value_key(v, seen)) for v in values)
 
 
 def _named_by_module(func: types.FunctionType) -> bool:
@@ -291,6 +299,7 @@ def hash_callable(
     mixer_attrs: Tuple[str] = _MIXER_ATTRS,
     set_cute_hash: bool = True,
     _seen: frozenset = frozenset(),
+    _use_memo: bool = True,
 ) -> str:
     """Hash a callable based on its code and captured compile-time values.
     Fast-path: if the callable (or its __wrapped__ base) has a ``__cute_hash__``
@@ -298,21 +307,32 @@ def hash_callable(
     metadata dunders are mixed in to produce the final dict-key hash.
     set_cute_hash: whether or not to set func.__cute_hash__
     _seen: internal; ids of the functions being hashed by the callers (cycle guard)
+    _use_memo: internal; False skips a __cute_hash__ that hash_callable itself memoized (a
+        caller-set __cute_hash__ is always used). A nested function's memoized hash was computed
+        from another root, where a cycle may have cut it at a different place: reusing it would
+        make the key depend on which mask was hashed first.
     """
+
+    def known_hash(obj):
+        if not hasattr(obj, "__cute_hash__"):
+            return None
+        if not _use_memo and getattr(obj, "_cute_hash_memoized", False):
+            return None
+        return obj.__cute_hash__
+
     # Resolve base hash
-    if hasattr(func, "__cute_hash__"):
-        base_hash = func.__cute_hash__
-    else:
+    base_hash = known_hash(func)
+    if base_hash is None:
         # Unwrap decorated functions (e.g., cute.jit wrappers).
         base_func = getattr(func, "__wrapped__", func)
 
-        if hasattr(base_func, "__cute_hash__"):
-            base_hash = base_func.__cute_hash__
-        else:
+        base_hash = known_hash(base_func)
+        if base_hash is None:
             base_hash = _compute_base_hash(base_func, _seen)
 
             if set_cute_hash:
                 base_func.__cute_hash__ = base_hash
+                base_func._cute_hash_memoized = True
 
     # Mix in mutable metadata dunders
     mixer_values = tuple(getattr(func, attr, None) for attr in mixer_attrs)
