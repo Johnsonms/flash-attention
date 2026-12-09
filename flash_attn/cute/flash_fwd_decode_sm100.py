@@ -321,6 +321,7 @@ class _SwapABCore:
         mCuSeqlensQ: cute.Tensor | None = None,
         mNumSplitsDynamic: cute.Tensor | None = None,  # (batch,) int32: splits per sequence
         tensormap_workspace: cute.Tensor | None = None,  # (num_ctas, 16) Int64 (ragged V only)
+        learnable_sink: cute.Tensor | None = None,  # (num_heads,) natural-log sink logit per Q head
     ):
         hdim = self.head_dim
         hdim_v = self.head_dim_v
@@ -523,6 +524,7 @@ class _SwapABCore:
             tile_sched_params,
             mVt_pv if const_expr(self.ragged_tma_V) else None,
             tensormap_workspace if const_expr(self.ragged_tma_V) else None,
+            learnable_sink,
         ).launch(
             grid=grid,
             block=(NUM_WG * WG_SIZE, 1, 1),
@@ -566,6 +568,7 @@ class _SwapABCore:
         tile_sched_params: SingleTileScheduler.Params,
         mV_gmem: cute.Tensor | None,
         tensormap_workspace: cute.Tensor | None,
+        learnable_sink: cute.Tensor | None,
     ):
         if const_expr(self.num_splits_dynamic):
             cute.arch.griddepcontrol_wait()  # the split counts
@@ -622,6 +625,7 @@ class _SwapABCore:
                 tile_sched_params.num_splits,
                 mV_gmem,
                 tensormap_workspace,
+                learnable_sink,
             )
 
     @cute.jit
@@ -657,6 +661,7 @@ class _SwapABCore:
         num_splits: Int32,
         mV_gmem: cute.Tensor | None,
         tensormap_workspace: cute.Tensor | None,
+        learnable_sink: cute.Tensor | None,
     ):
         """One split CTA: its contiguous KV block range (BlockInfo) of sequence bh_idx."""
         # Warp roles (see header): WG0 = MMA + TMA warps, WG1 / WG2 = softmax for even / odd KV blocks,
@@ -1565,6 +1570,9 @@ class _SwapABCore:
                 sRowMax,
                 sRowSumWarp,
                 mLSE_partial,
+                learnable_sink,
+                qhead_per_kvhead,
+                num_heads_kv,
             )
 
         # Free TMEM once every role is done with it.
@@ -1584,6 +1592,9 @@ class _SwapABCore:
         sRowMax: cute.Tensor,
         sRowSumWarp: cute.Tensor,
         mLSE_partial: cute.Tensor | None,
+        learnable_sink: cute.Tensor | None = None,
+        qhead_per_kvhead: Int32 | None = None,
+        num_heads_kv: Int32 | None = None,
     ):
         split_id, bh_idx = block_idx
         lane_owns_head = lane_idx < tile_hq
@@ -1602,6 +1613,29 @@ class _SwapABCore:
             inv_sum = Float32(0.0)
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
+            if cutlass.const_expr(learnable_sink is not None):
+                # The sink is one extra logit per query head with no value vector (see
+                # softmax.apply_learnable_sink): it adds exp(sink) to the denominator only. Split 0
+                # owns it, as in the standard kernel, so the combine counts it once; an empty split
+                # 0 (or a fully masked head) then gets O = 0 and LSE = sink. The running max is in
+                # scaled log2 units; when the sink exceeds it, rescale the sum and fold the
+                # correction into 1/L so the accumulated O needs no separate rescale.
+                if split_id == 0 and lane_idx < qhead_per_kvhead:
+                    sink_log2 = (
+                        Float32(learnable_sink[(bh_idx % num_heads_kv) * qhead_per_kvhead + lane_idx])
+                        * utils.LOG2_E
+                    )
+                    if sink_log2 != -Float32.inf:
+                        if row_sum == Float32(0.0) or sink_log2 > row_max_lane:
+                            correction = Float32(0.0)
+                            if row_sum > Float32(0.0):
+                                correction = cute.math.exp2(row_max_lane - sink_log2, fastmath=True)
+                            row_sum = row_sum * correction + Float32(1.0)
+                            row_max_lane = sink_log2
+                            inv_sum = correction * cute.arch.rcp_approx(row_sum)
+                        else:
+                            row_sum += cute.math.exp2(sink_log2 - row_max_lane, fastmath=True)
+                            inv_sum = cute.arch.rcp_approx(row_sum)
             sRowMax[lane_idx] = inv_sum
             if cutlass.const_expr(mLSE_partial is not None):
                 if lane_idx < mLSE_partial.shape[1]:
@@ -1705,7 +1739,6 @@ class FlashAttentionForwardSm100SwapAB:
         for value in (
             mCuSeqlensK,
             mSeqUsedQ,
-            learnable_sink,
             descale_tensors,
             blocksparse_tensors,
             tile_count_semaphore,
@@ -1787,4 +1820,5 @@ class FlashAttentionForwardSm100SwapAB:
             mCuSeqlensQ,
             num_splits_dynamic_ptr,
             tensormap_workspace,
+            learnable_sink,
         )
