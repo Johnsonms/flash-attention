@@ -13,6 +13,8 @@ env:
   # dq_dqv + dk); without them CI runs no MLA test at all. We cover the distinct backward
   # paths: sparse (kv_sparsity=True) non-causal + causal, dense (kv_sparsity=False), and
   # shared_kv=True. (deterministic/hdim/mha_type are single-valued for this test.)
+  # The paged_tail / paged_varlen_empty cases cover NaN rows in MLA TMA page tails: kb64
+  # (page 64 and 256), 1CTA 128-key and 2CTA, persistent CTAs (CLC), varlen with empty entries.
   FA4_TEST_FILTER: >-
     1024-1024-128-True-0-0.0-False-False-False-mha-dtype0
     or 1024-1024-128-False-0-0.0-False-False-False-mha-dtype0
@@ -32,6 +34,11 @@ env:
     or test_cuda_graph
     or test_varlen_backward_ignores_nan_padded_q_or_do
     or test_backward_seqused_q_ignores_nan_padding
+    or test_flash_attn_mla_paged_tail_nan and 1cta_kb64-h16-sq1-64-0
+    or test_flash_attn_mla_paged_varlen_empty and 2cta-h16-sq1-128-1
+    or test_flash_attn_mla_paged_tail_persistent and sq1-page256-1
+    or test_flash_attn_mla_paged_tail_persistent and 1cta-h128-sq1-page128-1
+    or test_flash_attn_mla_paged_tail_persistent and 2cta-h128-sq1-page128-1
 
 jobs:
   lint:
