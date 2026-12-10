@@ -1540,6 +1540,7 @@ def _flash_attn_fwd(
                 has_aux_tensors=aux_tensors is not None,
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
+                is_split_kv=is_split_kv,
                 registers=config.registers,
             )
         elif arch // 10 in [10, 11]:
