@@ -66,6 +66,7 @@ from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.flash_fwd_sm100 import DescaleTensors
 import flash_attn.cute.blackwell_helpers as fa_sm100_utils
+import flash_attn.cute.pipeline as pipeline_custom
 from flash_attn.cute.softmax import SoftmaxSm100, apply_learnable_sink, load_learnable_sink
 from flash_attn.cute.tile_scheduler import (
     SchedulerState,
@@ -823,7 +824,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         storage = smem.allocate(SharedStorage)
 
         # ==== TMEM ====
-        tmem_alloc_barrier = pipeline.NamedBarrier(
+        # TMEM handoffs span warp-role branches, so all waits and arrivals must be unaligned.
+        tmem_alloc_barrier = pipeline_custom.NamedBarrier(
             barrier_id=int(NamedBarrierFwdSm100_MLA2CTA.TmemPtr),
             num_threads=self.num_mma_threads + self.num_softmax_threads + self.num_epilogue_threads,
         )
@@ -1046,7 +1048,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             if const_expr(self.num_regs_mma < self.num_regs_per_thread):
                 cute.arch.setmaxregister_decrease(self.num_regs_mma)
             tmem.allocate(self.tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.mma(
                 sKd, sVd, sVt0, sVt1, sP, tmem_ptr, tiled_mma_Sd, tiled_mma_PV, pipeline_KV,
@@ -1054,13 +1056,13 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 pipeline_O1, block_info, SeqlenInfoCls, tile_scheduler=tile_scheduler,
             )
             tmem.relinquish_alloc_permit()
-            tmem_alloc_barrier.arrive_and_wait()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem.free(tmem_ptr)
 
         if warp_idx < self.epilogue_warp_indices[0]:
             if const_expr(self.num_regs_softmax > self.num_regs_per_thread):
                 cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             # keys 0-31 and keys 32-63 of the dual-GEMM accumulator (this lane half's partials)
             tStS_layout = self.tmem_acc_layout(self.tile_n)
@@ -1071,14 +1073,14 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 pipeline_S, pipeline_P, pipeline_sm_stats, pipeline_bitmask, block_info,
                 SeqlenInfoCls, tile_scheduler=tile_scheduler,
             )
-            tmem_alloc_barrier.arrive()
+            tmem_alloc_barrier.arrive_unaligned()
 
         if warp_idx >= self.epilogue_warp_indices[0] and warp_idx < self.load_warp_id:
             if const_expr(self.num_regs_epilogue < self.num_regs_per_thread):
                 cute.arch.setmaxregister_decrease(self.num_regs_epilogue)
             elif const_expr(self.num_regs_epilogue > self.num_regs_per_thread):
                 cute.arch.setmaxregister_increase(self.num_regs_epilogue)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             tOtO_layout = self.tmem_acc_layout(self.hdimv_split)
             tOtO0 = cute.make_tensor(tmem_ptr + self.tmem_offset_O0, tOtO_layout)
@@ -1088,7 +1090,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 pipeline_O0, pipeline_O1, pipeline_sm_stats, tiled_copy_O_r2g, block_info,
                 SeqlenInfoCls, tile_scheduler=tile_scheduler, learnable_sink=learnable_sink, mOlo=mOlo,
             )
-            tmem_alloc_barrier.arrive()
+            tmem_alloc_barrier.arrive_unaligned()
 
     @cute.jit
     def _kb64_blocks(self, block_info: BlockInfo, seqlen: SeqlenInfoQK, m_block: Int32, split_idx: Int32):
