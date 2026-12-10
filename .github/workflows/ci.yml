@@ -55,6 +55,7 @@ env:
     or test_mask_mod_kv_bounds
     or test_swapab_config
     or test_learnable_sink_split_fully_masked and split0_fully_masked-3
+    or test_fwd_config
 
 jobs:
   lint:
