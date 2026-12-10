@@ -17,6 +17,9 @@ env:
   # shared_kv=True. (deterministic/hdim/mha_type are single-valued for this test.)
   # The paged_tail / paged_varlen_empty cases cover NaN rows in MLA TMA page tails: kb64
   # (page 64 and 256), 1CTA 128-key and 2CTA, persistent CTAs (CLC), varlen with empty entries.
+  # test_utils / test_cache_utils select every test of those two files (compile-key and
+  # compile-cache unit tests, CPU only, a few seconds). test_mask_mod_kv_bounds selects every
+  # test of that file (skipped in the FakeTensorMode pass, compiled in the GPU pass).
   FA4_TEST_FILTER: >-
     1024-1024-128-True-0-0.0-False-False-False-mha-dtype0
     or 1024-1024-128-False-0-0.0-False-False-False-mha-dtype0
@@ -45,6 +48,9 @@ env:
     or test_flash_attn_mla_paged_tail_persistent and sq1-page256-1
     or test_flash_attn_mla_paged_tail_persistent and 1cta-h128-sq1-page128-1
     or test_flash_attn_mla_paged_tail_persistent and 2cta-h128-sq1-page128-1
+    or test_utils
+    or test_cache_utils
+    or test_mask_mod_kv_bounds
 
 jobs:
   lint:
