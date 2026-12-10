@@ -25,6 +25,9 @@ _DECODE = FwdHeuristicInputs(
 )
 # Varlen Q decode (cu_seqlens_q, host max_seqlen_q=1) over paged KV with used lengths.
 _VARLEN_PAGED = dict(has_cu_seqlens_q=True, total_q=3, has_seqused_k=True, page_size=128)
+# gpt-oss sliding-window decode: hd64, 64 query heads on 8 KV heads, causal local window.
+_HD64_WINDOW = dict(head_dim=64, head_dim_v=64, num_heads=64, num_heads_kv=8, causal=True,
+                    local=True, window_size_right=0)
 
 
 def decode(**changes) -> FwdHeuristicInputs:
@@ -142,6 +145,12 @@ def test_explicit_swapab_config_for_unsupported_problem_raises(changes, match):
         # A large page table hides the real lengths: its capacity keeps SwapAB.
         ({"batch_size": 256, "total_q": 256, "max_seqlen_k": 512, "seqlen_k_capacity": 262144,
           "has_seqused_k": True, "page_size": 128}, True),
+        # hd64 windows shorter than one 256-token KV block (gpt-oss SWA): up to 2.27x slower.
+        *(({**_HD64_WINDOW, "window_size_left": left, **extra}, False)
+          for left in (0, 127, 255) for extra in ({}, {"has_learnable_sink": True})),
+        # A whole block of window, or hd128, keeps SwapAB.
+        ({**_HD64_WINDOW, "window_size_left": 256}, True),
+        ({**_HD64_WINDOW, "window_size_left": 127, "head_dim": 128, "head_dim_v": 128}, True),
         # SM103 decode with a learnable_sink keeps the standard kernel; without a sink, and on
         # SM100 with one, SwapAB stays.
         ({**_VARLEN_PAGED, "device_arch": 103, "has_learnable_sink": True}, False),
