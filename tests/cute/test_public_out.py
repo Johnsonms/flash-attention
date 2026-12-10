@@ -195,6 +195,28 @@ def test_shared_kv_mla_out_shape_follows_qv():
     _validate_public_out(torch.empty(2, 1, 8, 512, dtype=torch.bfloat16), None, kv, kv, qv, None, ())
 
 
+@pytest.mark.parametrize(
+    "shape, strides",
+    [
+        ((2, 2, 1, 128), (1024, 256, 129, 1)),  # size-1 heads dim with a stride of 129 elements
+        ((1, 1, 3, 8), (48, 2, 24, 1)),  # size-1 batch and seqlen dims, the 2 not a multiple of 8
+    ],
+    ids=["size1_heads", "size1_outer"],
+)
+def test_size1_dim_misaligned_stride_raises(shape, strides):
+    """The public check and the forward's own layout check agree on size-1 dimensions."""
+    from flash_attn.cute.cute_dsl_utils import validate_output_layout
+    from flash_attn.cute.interface import _validate_public_out
+
+    q = torch.zeros(shape, dtype=torch.bfloat16)
+    kv = torch.zeros(shape[0], 64, shape[2], shape[3], dtype=torch.bfloat16)
+    out = torch.as_strided(torch.empty(4096, dtype=torch.bfloat16), shape, strides)
+    with pytest.raises(AssertionError):
+        validate_output_layout(out, "out", align_bytes=16)
+    with pytest.raises(ValueError, match="multiples"):
+        _validate_public_out(out, q, kv, kv, None, None, ())
+
+
 def test_fp8_out_dtype_is_bf16():
     from flash_attn.cute.interface import _validate_public_out
 
@@ -391,6 +413,18 @@ def test_shared_kv_mla_out_matches():
     ref, _ = flash_attn_func(q, kv, kv)
     out = torch.empty_like(ref)
     assert_written_in_place(flash_attn_func(q, kv, kv, out=out), out, ref)
+
+
+@gpu
+def test_shared_kv_mla_q_and_qv_out_matches():
+    """k is v (hdim 512) with both q and a differently shaped qv: the forward runs on qv, so out
+    takes qv's shape (8 heads), not q's (16)."""
+    torch.manual_seed(SEED)
+    q, qv, kv = rand(2, 1, 16, 512), rand(2, 1, 8, 512), rand(2, 256, 1, 512)
+    ref, _ = flash_attn_func(q, kv, kv, qv=qv)
+    assert ref.shape == (2, 1, 8, 512)
+    out = torch.full_like(ref, float("nan"))
+    assert_written_in_place(flash_attn_func(q, kv, kv, qv=qv, out=out), out, ref)
 
 
 @gpu
