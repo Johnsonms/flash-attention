@@ -1484,11 +1484,13 @@ class SwapABPolicy:
     short_kv_min_heads: int = 512
     # Automatic selection also keeps the standard kernel for hd64 sliding windows shorter than one
     # 256-token KV block (gpt-oss SWA layers: window 128, 64/8 heads): the window touches one or two
-    # blocks, so SwapAB's per-CTA fixed cost dominates. B200 CUDA-graph decode sweep (bf16, 64/8
-    # heads, 128-token pages, varlen Q, ctx 8192, batch 1-128, with and without learnable_sink):
-    # SwapAB was 1.10-2.27x slower at windows 127 and 255 (equal at batch 32, window 255) and
-    # 0.53-1.02x at windows 511 and 1023. hd128 (32/8 heads) crosses over per batch; not covered.
+    # blocks, so SwapAB's per-CTA fixed cost dominates. Scope: bf16, 64 query / 8 KV heads, 128-token
+    # pages, varlen Q, ctx 8192, batch 1-128, with and without learnable_sink. B200 (SM100): SwapAB
+    # was 1.10-2.27x slower at windows 127 and 255 (equal at batch 32, window 255). B300 (SM103):
+    # 1.08-2.59x slower at windows 127 and 255. hd128 (32/8 heads) crosses over per batch and is not
+    # covered. A SwapAB request still overrides the rule.
     short_window_head_dim: int = 64
+    short_window_device_archs: tuple[int, ...] = (100, 103)
 
     def supports_head_dims(self, head_dim: int, head_dim_v: int) -> bool:
         """Tested and benchmarked head dims. Adding a shape needs tests and a decode benchmark."""
@@ -1592,7 +1594,8 @@ class SwapABPolicy:
             and inputs.batch_size * inputs.num_heads_kv >= self.short_kv_min_heads
         )
         short_window = (
-            inputs.head_dim == inputs.head_dim_v == self.short_window_head_dim
+            inputs.device_arch in self.short_window_device_archs
+            and inputs.head_dim == inputs.head_dim_v == self.short_window_head_dim
             and inputs.local
             and inputs.window_size_left is not None
             and 0 <= inputs.window_size_left < self.tile_n
