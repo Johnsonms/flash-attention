@@ -226,6 +226,58 @@ def test_fp8_out_dtype_is_bf16():
         _validate_public_out(torch.empty(2, 64, 4, 128, dtype=torch.float8_e4m3fn), q, k, v, None, None, ())
 
 
+@pytest.mark.parametrize("alias", ["q", "k", "v", "v_partial", "page_table"])
+def test_out_overlapping_an_input_raises(alias):
+    """out must not share memory with an input: out=v would let CTAs read V rows that others
+    have already overwritten. Validation runs before any kernel, so this runs on CPU too."""
+    shape, n = (2, 64, 4, 128), 2 * 64 * 4 * 128
+    buf = torch.zeros(3 * n, device=DEV, dtype=torch.bfloat16)
+    q, k = (torch.zeros(shape, device=DEV, dtype=torch.bfloat16) for _ in range(2))
+    v = buf[:n].view(shape)
+    kw = {}
+    if alias == "page_table":
+        # an int32 page table placed inside out's bytes
+        out = torch.empty(shape, device=DEV, dtype=torch.bfloat16)
+        table = out.view(-1).view(torch.int32)[:4].view(2, 2)
+        q = torch.zeros(2, 1, 4, 128, device=DEV, dtype=torch.bfloat16)
+        k, v = (torch.zeros(4, 128, 4, 128, device=DEV, dtype=torch.bfloat16) for _ in range(2))
+        out = out[:, :1]
+        kw = dict(page_table=table, seqused_k=torch.tensor([128, 128], device=DEV, dtype=torch.int32))
+        name = "an input"
+    else:
+        # v_partial: out starts half-way into v's bytes
+        out = {"q": q, "k": k, "v": v, "v_partial": buf[n // 2 : n // 2 + n].view(shape)}[alias]
+        name = alias.split("_")[0]
+    fn = flash_attn_varlen_func if kw else flash_attn_func
+    with torch.no_grad(), pytest.raises(ValueError, match=f"overlaps {name}"):
+        fn(q, k, v, out=out, **kw)
+
+
+def test_out_disjoint_views_of_one_buffer_pass_validation():
+    """Views of one buffer with disjoint byte spans pass, including out right after v."""
+    from flash_attn.cute.interface import _validate_public_out
+
+    shape, n = (2, 64, 4, 128), 2 * 64 * 4 * 128
+    buf = torch.zeros(4 * n, dtype=torch.bfloat16)
+    q, k, v, out = (buf[i * n : (i + 1) * n].view(shape) for i in range(4))
+    _validate_public_out(out, q, k, v, None, None, (q, k, v))
+    # The check compares byte spans, so it is conservative: interleaved views (q and out as the
+    # two head halves of one buffer) do not share elements but are rejected.
+    both = torch.zeros(2, 64, 8, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="overlaps q"):
+        _validate_public_out(both[:, :, 4:], both[:, :, :4], k, v, None, None, ())
+
+
+def test_inference_tensor_out_outside_inference_mode_raises():
+    """mark_dirty would raise only after the kernel wrote into out; raise before instead."""
+    q, k, v = (torch.zeros(2, 64, 4, 128, device=DEV, dtype=torch.bfloat16) for _ in range(3))
+    with torch.inference_mode():
+        out = torch.full((2, 64, 4, 128), float("nan"), device=DEV, dtype=torch.bfloat16)
+    with torch.no_grad(), pytest.raises(RuntimeError, match="inference tensor"):
+        flash_attn_func(q, k, v, out=out)
+    assert out.isnan().all(), "out must be untouched"
+
+
 @gpu
 def test_out_on_other_device_raises():
     q, k, v = rand(2, 64, 4, 128), rand(2, 64, 4, 128), rand(2, 64, 4, 128)
@@ -425,6 +477,40 @@ def test_shared_kv_mla_q_and_qv_out_matches():
     assert ref.shape == (2, 1, 8, 512)
     out = torch.full_like(ref, float("nan"))
     assert_written_in_place(flash_attn_func(q, kv, kv, qv=qv, out=out), out, ref)
+
+
+@gpu
+def test_out_disjoint_slice_of_shared_buffer_matches():
+    """q, k, v and out as four disjoint slices of one allocation: accepted, bitwise equal."""
+    torch.manual_seed(SEED)
+    buf = torch.randn(4, 2, 256, 4, 128, device="cuda", dtype=torch.bfloat16)
+    q, k, v, out = buf.unbind(0)
+    ref, _ = flash_attn_func(q, k, v, causal=True)
+    out.fill_(float("nan"))
+    assert_written_in_place(flash_attn_func(q, k, v, causal=True, out=out), out, ref)
+
+
+@gpu
+@pytest.mark.parametrize("num_splits", [1, 3, 0])
+def test_head_major_out_matches(num_splits):
+    """A head-major out, (b, h, s, d) storage transposed to (b, s, h, d): the strided epilogue
+    and the split-KV combine write into it."""
+    torch.manual_seed(SEED)
+    sq = 1 if num_splits != 1 else 200
+    q, k, v = rand(2, sq, 8, 128), rand(2, 4096, 2, 128), rand(2, 4096, 2, 128)
+    ref, _ = flash_attn_func(q, k, v, num_splits=num_splits)
+    out = torch.full((2, 8, sq, 128), float("nan"), device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    assert_written_in_place(flash_attn_func(q, k, v, num_splits=num_splits, out=out), out, ref)
+
+
+@gpu
+def test_inference_tensor_out_in_inference_mode_matches():
+    torch.manual_seed(SEED)
+    q, k, v = rand(2, 128, 4, 128), rand(2, 128, 4, 128), rand(2, 128, 4, 128)
+    ref, _ = flash_attn_func(q, k, v)
+    with torch.inference_mode():
+        out = torch.empty_like(ref)
+        assert_written_in_place(flash_attn_func(q, k, v, out=out), out, ref)
 
 
 @gpu

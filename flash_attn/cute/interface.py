@@ -11,6 +11,7 @@ from functools import lru_cache
 from typing import Callable, Literal, NamedTuple, Optional, Tuple
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 
 
@@ -3899,7 +3900,46 @@ def _validate_gather_bwd_kwargs(
     return gather_bwd_token_chunk
 
 
-def _validate_public_out(out, q, k, v, qv, scales, grad_inputs):
+def _tensors_in(args):
+    """The tensors among args, looking inside lists, tuples and NamedTuples."""
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            yield a
+        elif isinstance(a, (list, tuple)):
+            yield from _tensors_in(a)
+
+
+def _byte_span(t):
+    """[start, end) bytes of t's elements in its storage; None for an empty tensor."""
+    if t.numel() == 0:
+        return None
+    last = sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
+    start = t.storage_offset() * t.element_size()
+    return start, start + (last + 1) * t.element_size()
+
+
+def _check_out_overlap(out, inputs):
+    """Raise if out shares memory with an input (torch's out= ops reject that too): the kernel
+    would read input elements that other CTAs have already overwritten. A conservative O(1)
+    check per input: same storage and intersecting byte spans. Views of one buffer with
+    disjoint spans pass; interleaved views are rejected."""
+    if out.device.type == "meta" or isinstance(out, FakeTensor):
+        return
+    out_span = _byte_span(out)
+    if out_span is None:
+        return
+    out_storage = out.untyped_storage().data_ptr()
+    for name, t in inputs:
+        if t.device != out.device or isinstance(t, FakeTensor):
+            continue
+        span = _byte_span(t)
+        if span is None or t.untyped_storage().data_ptr() != out_storage:
+            continue
+        if span[0] < out_span[1] and out_span[0] < span[1]:
+            raise ValueError(f"out must not overlap any input, but it overlaps {name}")
+
+
+def _validate_public_out(out, q, k, v, qv, scales, grad_inputs, other_inputs=()):
     """Check a caller's out= buffer at the public entry point. Raises TypeError / ValueError /
     RuntimeError that name the problem (not asserts, which python -O strips)."""
     if out is None:
@@ -3909,6 +3949,11 @@ def _validate_public_out(out, q, k, v, qv, scales, grad_inputs):
     if out.requires_grad:
         # mark_dirty on a leaf that requires grad would hand back a different tensor object.
         raise RuntimeError("out must not require grad (out= is inference-only)")
+    if out.is_inference() and not torch.is_inference_mode_enabled():
+        # Checked here: mark_dirty would raise only after the kernel has written into out.
+        raise RuntimeError(
+            "out is an inference tensor; it can be written only under torch.inference_mode()"
+        )
     if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in grad_inputs):
         raise RuntimeError(
             "out= does not support automatic differentiation: call without out=, "
@@ -3955,6 +4000,10 @@ def _validate_public_out(out, q, k, v, qv, scales, grad_inputs):
             if st < extent:
                 raise ValueError(f"out's strides {strides} make its elements overlap")
             extent = st * n
+    named = [("q", q), ("k", k), ("v", v), ("qv", qv)]
+    named += [("scales", t) for t in _tensors_in([scales])]
+    named += [("an input", t) for t in _tensors_in([grad_inputs, other_inputs])]
+    _check_out_overlap(out, [(n, t) for n, t in named if t is not None])
 
 
 def flash_attn_func(
@@ -4011,15 +4060,20 @@ def flash_attn_func(
         be at least the extent of the dimensions with smaller strides, so a layout with an outer
         stride smaller than an inner stride may be rejected even when its elements do not overlap.
         The result is written into it and it is returned as the first output, so a CUDA graph can
-        capture the call with a fixed output address. It must not overlap any input, and must not
-        itself require grad. out= is inference-only: it raises when autograd would record the call
-        (q, k, v, qv or learnable_sink requires grad and grad mode is on), as torch's out=
+        capture the call with a fixed output address. It must not overlap any input; this is
+        checked conservatively, by byte span within one storage, so interleaved views of one buffer
+        are rejected too. It must not itself require grad, and an inference tensor is accepted only
+        under torch.inference_mode(). out= is inference-only: it raises when autograd would record
+        the call (q, k, v, qv or learnable_sink requires grad and grad mode is on), as torch's out=
         functions do. The LSE (return_lse) and split-KV workspaces are still allocated per call.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
-    _validate_public_out(out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink))
+    _validate_public_out(
+        out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink),
+        (gather_kv_indices, aux_tensors, block_sparse_tensors, block_sparse_tensors_bwd),
+    )
     if (
         gather_bwd_token_chunk is not None
         and q.dim() == 4
@@ -4196,10 +4250,12 @@ def flash_attn_varlen_func(
         the extent of the dimensions with smaller strides, so a layout with an outer stride smaller
         than an inner stride may be rejected even when its elements do not overlap. The result is
         written into it and it is returned as the first output, so a CUDA graph can capture the
-        call with a fixed output address. It must not overlap any input, and must not itself
-        require grad. out= is inference-only: it raises when autograd would record the call (q, k,
-        v, qv or learnable_sink requires grad and grad mode is on), as torch's out= functions do.
-        The LSE (return_lse) and split-KV workspaces are still allocated per call.
+        call with a fixed output address. It must not overlap any input; this is checked
+        conservatively, by byte span within one storage, so interleaved views of one buffer are
+        rejected too. It must not itself require grad, and an inference tensor is accepted only
+        under torch.inference_mode(). out= is inference-only: it raises when autograd would record
+        the call (q, k, v, qv or learnable_sink requires grad and grad mode is on), as torch's out=
+        functions do. The LSE (return_lse) and split-KV workspaces are still allocated per call.
     """
     if isinstance(scales, BlockScales):
         raise NotImplementedError(
@@ -4208,7 +4264,11 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
-    _validate_public_out(out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink))
+    _validate_public_out(
+        out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink),
+        (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, gather_kv_indices, page_table,
+         block_sparse_tensors, aux_tensors, scheduler_metadata),
+    )
     return FlashAttnVarlenFunc.apply(
         q,
         k,
