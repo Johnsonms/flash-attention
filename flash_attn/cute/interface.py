@@ -3918,6 +3918,29 @@ def flash_attn_func(
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
+    mask_mod: a @cute.jit callable (batch, head, q_idx, kv_idx, seqlen_info, aux_tensors)
+        returning True for the keys a query keeps. It may carry __kv_bounds__, a @cute.jit
+        callable (q_idx_min, q_idx_max, seqlen_info, aux_tensors) -> (kv_idx_min, kv_idx_max)
+        of Int32 that lets the forward skip KV blocks the mask removes entirely:
+        - For the query rows [q_idx_min, q_idx_max) of one tile (positions in the sequence, as
+          mask_mod's q_idx; packed GQA rows are mapped back) it returns a half-open key range
+          [kv_idx_min, kv_idx_max) in mask_mod's kv_idx units. Blocks outside the range are not
+          loaded; blocks that overlap it still apply mask_mod to every key.
+        - The range must contain every key the mask keeps for every row in [q_idx_min,
+          q_idx_max), every head and every batch (there is no head or batch argument; use
+          seqlen_info or aux_tensors for per-sequence data). A kept key outside the range is
+          dropped without an error.
+        - Negative values and values past seqlen_k are clipped. The range is rounded out to
+          whole key blocks, so an empty or inverted range may still visit one block (for
+          example (1, 1) visits block 0), where mask_mod decides as usual. An empty range
+          means the mask keeps no key for those rows, so they get output 0 and LSE -inf
+          either way.
+        - Used by the SM90 and SM100 forward. The SM80/SM120 forward, block-sparse attention
+          (block_sparse_tensors decide the blocks) and the backward ignore it and give the
+          same result without the skip.
+        - It is compiled into the kernel like mask_mod, and the values it captures are fixed at
+          its first use: read values that change between calls from aux_tensors.
+
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
         (FP8 then uses descale 1).
         - TensorwiseScales: FP8 Q/K/V.
@@ -4046,6 +4069,8 @@ def flash_attn_varlen_func(
         so we arrange for nheads as the contiguous mode for better vectorization.
 
     gather_kv_indices: used for topk sparsity with MLA absorption kernel.
+
+    mask_mod: see flash_attn_func, including the optional __kv_bounds__ block-range hint.
 
     page_table: paged KV. When pages load by TMA (a page holds whole key tiles), a tile loads
         every row of its block, including rows past seqused_k in a sequence's last, partially
