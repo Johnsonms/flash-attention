@@ -928,8 +928,9 @@ def test_flash_attn_output(
             window_size = (None, -window_size[1])
         elif local_enum == 3:
             window_size = (-window_size[0], None)
-        # -1 means "unbounded" to the interface (FA2 sentinel); the reference takes it as None.
-        window_size = tuple(None if w == -1 else w for w in window_size)
+        # The API gets the raw tuple (a -1 side means unbounded to the interface); the reference
+        # takes sides literally, so it gets -1 as None.
+        window_size_ref = tuple(None if w == -1 else w for w in window_size)
         if local:
             print("window size = ", window_size)
         # window_size = (-1, -1) if not local else (16, 0)
@@ -962,7 +963,7 @@ def test_flash_attn_output(
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
-            window_size=window_size,
+            window_size=window_size_ref,
             attention_chunk=attention_chunk,
             learnable_sink=learnable_sink_ref,
             softcap=softcap,
@@ -978,7 +979,7 @@ def test_flash_attn_output(
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
-            window_size=window_size,
+            window_size=window_size_ref,
             attention_chunk=attention_chunk,
             learnable_sink=learnable_sink_ref,
             softcap=softcap,
