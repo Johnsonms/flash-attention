@@ -53,6 +53,8 @@ if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
 from flash_attn.cute import utils
 from flash_attn.cute import fa_logging
 from flash_attn.cute.cute_dsl_utils import (
+    _has_aligned_pointer,
+    _is_aligned_layout,
     get_aux_tensor_metadata,
     get_broadcast_dims,
     get_num_sms_for_selection,
@@ -3618,8 +3620,10 @@ class FlashAttnFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | BlockScales | None = None,
+        out: Optional[torch.Tensor] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
+        out_given = out is not None
         shared_kv = k is v
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
@@ -3651,7 +3655,10 @@ class FlashAttnFunc(torch.autograd.Function):
             gather_bwd_recompute_p=gather_bwd_recompute_p,
             config=config,
             scales=scales,
+            out=out,
         )
+        if out_given:
+            ctx.mark_dirty(out)
         ctx.save_for_backward(q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, *(aux_tensors or ()))
         ctx.gather_bwd_recompute_p = gather_bwd_recompute_p
         ctx.shared_kv = shared_kv
@@ -3700,9 +3707,9 @@ class FlashAttnFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 16)
+                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 17)
             else:
-                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 16)
+                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 17)
         else:
             bwd_result = _flash_attn_bwd(
                 q,
@@ -3731,7 +3738,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 16)
+            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 17)
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -3773,8 +3780,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | None = None,
+        out: Optional[torch.Tensor] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
+        out_given = out is not None
         shared_kv = k is v
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
@@ -3817,7 +3826,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             gather_bwd_recompute_p=gather_bwd_recompute_p,
             config=config,
             scales=scales,
+            out=out,
         )
+        if out_given:
+            ctx.mark_dirty(out)
         ctx.save_for_backward(
             q,
             k,
@@ -3895,9 +3907,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 18)
+                return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 19)
             else:
-                return dq, dk, dv, dqv, *((None,) * 12), dsink, *((None,) * 18)
+                return dq, dk, dv, dqv, *((None,) * 12), dsink, *((None,) * 19)
         else:
             bwd_result = _flash_attn_bwd(
                 q,
@@ -3931,7 +3943,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, *((None,) * 12), dsink, *((None,) * 18)
+            return dq, dk, dv, None, *((None,) * 12), dsink, *((None,) * 19)
 
 
 def _validate_gather_bwd_kwargs(
@@ -3971,6 +3983,64 @@ def _validate_gather_bwd_kwargs(
     return gather_bwd_token_chunk
 
 
+def _validate_public_out(out, q, k, v, qv, scales, grad_inputs):
+    """Check a caller's out= buffer at the public entry point. Raises TypeError / ValueError /
+    RuntimeError that name the problem (not asserts, which python -O strips)."""
+    if out is None:
+        return
+    if not isinstance(out, torch.Tensor):
+        raise TypeError(f"out must be a torch.Tensor or None, got {type(out).__name__}")
+    if out.requires_grad:
+        # mark_dirty on a leaf that requires grad would hand back a different tensor object.
+        raise RuntimeError("out must not require grad (out= is inference-only)")
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in grad_inputs):
+        raise RuntimeError(
+            "out= does not support automatic differentiation: call without out=, "
+            "or under torch.no_grad() / torch.inference_mode()"
+        )
+    # The query the forward actually uses: shared-KV MLA (k is v, hdim 512) runs on qv, or on q
+    # when qv is None; absorbed MLA may pass q=None.
+    if k is v and v.shape[-1] == 512:
+        q_eff = qv if qv is not None else q
+    else:
+        q_eff = q if q is not None else qv
+    expected_shape = (*q_eff.shape[:-1], v.shape[-1])
+    if tuple(out.shape) != expected_shape:
+        raise ValueError(f"out has shape {tuple(out.shape)}, expected {expected_shape}")
+    is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    expected_dtype = torch.bfloat16 if is_fp8 or isinstance(scales, BlockScales) else q_eff.dtype
+    if out.dtype != expected_dtype:
+        raise ValueError(f"out has dtype {out.dtype}, expected {expected_dtype}")
+    if out.device != q_eff.device:
+        raise ValueError(f"out is on {out.device}, expected {q_eff.device} (the device of q)")
+    strides = out.stride()
+    if strides[-1] != 1 or 0 in strides:
+        raise ValueError(
+            "out must have a contiguous last dimension and no broadcast dimensions, "
+            f"got strides {strides}"
+        )
+    # The same pointer and stride checks the forward asserts (validate_output_layout), so the two
+    # agree for size-1 dimensions, empty tensors and FakeTensor.
+    align_bytes = 32 if v.shape[-1] == 512 else 16
+    if not _has_aligned_pointer(out, align_bytes):
+        raise ValueError(f"out's data pointer must be {align_bytes}-byte aligned")
+    if not out.is_contiguous():
+        if not _is_aligned_layout(out, align_bytes):
+            stride_align = max(1, align_bytes // out.element_size())
+            raise ValueError(
+                f"out's strides {strides} must be multiples of {stride_align} elements "
+                f"({align_bytes} bytes) in every dimension but the last"
+            )
+        # No two elements may share memory: ordered by stride, each stride must cover the
+        # extent of the dimensions inside it (padding allowed, overlap not).
+        dims = sorted((st, n) for st, n in zip(strides, out.shape) if n > 1)
+        extent = 1
+        for st, n in dims:
+            if st < extent:
+                raise ValueError(f"out's strides {strides} make its elements overlap")
+            extent = st * n
+
+
 def flash_attn_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3997,6 +4067,7 @@ def flash_attn_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | BlockScales | None = None,
+    out: Optional[torch.Tensor] = None,
 ):
     """Compute attention.
 
@@ -4022,10 +4093,24 @@ def flash_attn_func(
         Native MXFP8 PV does not support local or modified attention.
         BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
         attention.
+
+    out: optional preallocated output, (batch, seqlen_q, nheads, hdim_v), with the output dtype
+        (q's dtype; bf16 for FP8 or MXFP8 inputs) on q's device (qv's for shared-KV MLA). The last
+        dimension is contiguous and the pointer 16-byte aligned (32-byte for hdim_v 512); other
+        strides may be padded but must be multiples of that alignment (size-1 dimensions included),
+        and no two elements may overlap. Padded strides must be ordered: a dimension's stride must
+        be at least the extent of the dimensions with smaller strides, so a layout with an outer
+        stride smaller than an inner stride may be rejected even when its elements do not overlap.
+        The result is written into it and it is returned as the first output, so a CUDA graph can
+        capture the call with a fixed output address. It must not overlap any input, and must not
+        itself require grad. out= is inference-only: it raises when autograd would record the call
+        (q, k, v, qv or learnable_sink requires grad and grad mode is on), as torch's out=
+        functions do. The LSE (return_lse) and split-KV workspaces are still allocated per call.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
+    _validate_public_out(out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink))
     if (
         gather_bwd_token_chunk is not None
         and q.dim() == 4
@@ -4066,6 +4151,7 @@ def flash_attn_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        out,
     )
 
 
@@ -4105,6 +4191,7 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | None = None,
+    out: Optional[torch.Tensor] = None,
 ):
     """
     Tensor arguments:
@@ -4199,6 +4286,19 @@ def flash_attn_varlen_func(
     scales: dequantization scales of low-precision Q/K/V; TensorwiseScales for FP8, which is
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
         support only dense attention, through flash_attn_func.
+    out: optional preallocated output, shaped like the returned out ((total_q, nheads, hdim_v) or
+        (batch, seqlen_q, nheads, hdim_v)), with the output dtype (q's dtype, or qv's when q is
+        None or for shared-KV MLA; bf16 for FP8) on the same device. The last dimension is
+        contiguous and the pointer 16-byte aligned (32-byte for hdim_v 512); other strides may be
+        padded but must be multiples of that alignment (size-1 dimensions included), and no two
+        elements may overlap. Padded strides must be ordered: a dimension's stride must be at least
+        the extent of the dimensions with smaller strides, so a layout with an outer stride smaller
+        than an inner stride may be rejected even when its elements do not overlap. The result is
+        written into it and it is returned as the first output, so a CUDA graph can capture the
+        call with a fixed output address. It must not overlap any input, and must not itself
+        require grad. out= is inference-only: it raises when autograd would record the call (q, k,
+        v, qv or learnable_sink requires grad and grad mode is on), as torch's out= functions do.
+        The LSE (return_lse) and split-KV workspaces are still allocated per call.
     """
     if isinstance(scales, BlockScales):
         raise NotImplementedError(
@@ -4207,6 +4307,7 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
+    _validate_public_out(out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink))
     return FlashAttnVarlenFunc.apply(
         q,
         k,
@@ -4243,6 +4344,7 @@ def flash_attn_varlen_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        out,
     )
 
 
