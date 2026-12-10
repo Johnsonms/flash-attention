@@ -772,6 +772,23 @@ def test_single_doc_bwd_minimal():
     assert dv_err < 0.05, f"dV error too large: {dv_err:.2e}"
 
 
+# (128, 64) is the hdim 256 tile that fits SM90 shared memory; collected only there.
+_SM90_HD256_TILE = [(128, 64)] if COMPUTE_CAPABILITY == 9 else []
+
+
+def _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n, use_block_sparsity):
+    """On H100 the SM90 forward fails to launch at hdim 256 with this file's other tiles
+    ((128, 128), (128, 112), (64, 128) need 289 to 321 KiB of shared memory with Q and two K/V
+    stages; SM90 has 227 KiB), and the config check now rejects them. (128, 64) runs there, but
+    not with block sparsity: its backward needs 64-wide KV blocks and
+    test_sm90_block_sparse_fwd_tile_fits_block_size covers hdim 256 block sparsity."""
+    if (tile_m, tile_n) == (128, 64):
+        if headdim != 256 or use_block_sparsity:
+            pytest.skip("(128, 64) runs at hdim 256 without block sparsity only")
+    elif COMPUTE_CAPABILITY == 9 and headdim == 256:
+        pytest.skip(f"tile {(tile_m, tile_n)} exceeds SM90 shared memory at hdim 256")
+
+
 @pytest.mark.parametrize("seqlen_q,seqlen_k", SEQLEN_PAIRS_COMPREHENSIVE)
 @pytest.mark.parametrize("nheads", [16])
 @pytest.mark.parametrize("kv_mode", ["mha", "gqa", "mqa"])
@@ -782,7 +799,7 @@ def test_single_doc_bwd_minimal():
     "mask_name",
     ["block_diagonal", "mini_causal"],
 )
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112)])
+@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), *_SM90_HD256_TILE])
 def test_static_masks(
     seqlen_q, seqlen_k, nheads, kv_mode, headdim, dtype, use_block_sparsity, mask_name, tile_m, tile_n
 ):
@@ -794,6 +811,7 @@ def test_static_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+    _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n, use_block_sparsity)
 
     _run_mask_test(
         seqlen_q=seqlen_q,
@@ -830,7 +848,7 @@ def test_static_masks(
         ("document", None),
     ],
 )
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128)])
+@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128), *_SM90_HD256_TILE])
 @pytest.mark.parametrize("use_autograd", [True, False])
 def test_parameterized_masks(
     seqlen_q, seqlen_k, nheads, kv_mode, headdim, dtype, use_block_sparsity, mask_name, window_size, tile_m, tile_n, use_autograd,
@@ -846,6 +864,7 @@ def test_parameterized_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+    _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n, use_block_sparsity)
 
     _run_mask_test(
         seqlen_q=seqlen_q,
