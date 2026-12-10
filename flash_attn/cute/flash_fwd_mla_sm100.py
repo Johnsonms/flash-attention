@@ -52,6 +52,12 @@ from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManager
 
 
 from flash_attn.cute.named_barrier import NamedBarrierFwdSm100_MLA2CTA
+from flash_attn.cute.tensormap_utils import (
+    acquire_tensormap,
+    bound_rows,
+    cta_tensormap_slot,
+    paged_tail_rows,
+)
 
 
 class FlashAttentionMLAForwardSm100:
@@ -413,11 +419,17 @@ class FlashAttentionMLAForwardSm100:
         window_size_right: Int32 | int | None = None,
         learnable_sink: Optional[cute.Tensor] = None,
         mOlo: Optional[cute.Tensor] = None,          # same shape/dtype as mO: bf16 rounding residual of O
+        tensormap_workspace: Optional[cute.Tensor] = None,  # (num_ctas, 16) Int64, TMA pages
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
         # fmt: on
         assert descale_tensors is None, "fp8 descales are not supported by 2CTA MLA"
+        # TMA pages: bound the V^T loads (the PV operand) of a sequence's last, partially used
+        # page by its used rows (see load), so rows past seqlen_k arrive zero-filled.
+        self.bound_paged_V = self.use_tma_KV and mPageTable is not None
+        if const_expr(self.bound_paged_V):
+            assert tensormap_workspace is not None, "TMA pages need a tensormap workspace"
         self.store_P = mP is not None
         self.store_row_max = mRowMax is not None
         self.store_O_residual = mOlo is not None
@@ -785,6 +797,8 @@ class FlashAttentionMLAForwardSm100:
             mIndexTopk,
             mPageTable,
             learnable_sink,
+            mVt if const_expr(self.bound_paged_V) else None,
+            tensormap_workspace if const_expr(self.bound_paged_V) else None,
             tma_atom_Q,
             tma_atom_Qv,
             tma_atom_K,
@@ -844,6 +858,8 @@ class FlashAttentionMLAForwardSm100:
         mIndexTopk: Optional[cute.Tensor],
         mPageTable: Optional[cute.Tensor],
         learnable_sink: Optional[cute.Tensor],
+        mVt_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
         tma_atom_Q: cute.CopyAtom,
         tma_atom_Qv: cute.CopyAtom,
         tma_atom_K: Optional[cute.CopyAtom],
@@ -1188,6 +1204,8 @@ class FlashAttentionMLAForwardSm100:
                 tile_scheduler=tile_scheduler,
                 mPageTable=mPageTable,
                 mCuSeqlensQ=mCuSeqlensQ,
+                mVt_gmem=mVt_gmem,
+                tensormap_workspace=tensormap_workspace,
             )
 
         if warp_idx == self.mma_warp_id:
@@ -1935,6 +1953,8 @@ class FlashAttentionMLAForwardSm100:
         tile_scheduler: TileSchedulerProtocol,
         mPageTable: Optional[cute.Tensor] = None,
         mCuSeqlensQ: Optional[cute.Tensor] = None,
+        mVt_gmem: Optional[cute.Tensor] = None,
+        tensormap_workspace: Optional[cute.Tensor] = None,
     ):
         # ==== Load warp ====
         # Description: loads tiles of Q, Qv, K, V, V0, V1 from gmem to smem using TMA
@@ -1952,6 +1972,21 @@ class FlashAttentionMLAForwardSm100:
             producer_state_V = pipeline.make_pipeline_state(Producer, stages=self.num_stages_V)
         if const_expr(self.use_tma_O):
             producer_phase_O = Int32(1)
+
+        # TMA pages (page_size == tile_n): a box loads the whole page, also the rows past
+        # seqlen_k in the last, partially used one. Their scores are masked, but P = 0 times a
+        # NaN V row is NaN. The last page's V^T loads (the PV operand) go through this CTA's
+        # copy of the V^T descriptor with the rows extent cut at the page's used rows, so those
+        # rows arrive zero-filled (as the ragged V loads of FlashAttentionForwardSm100). The S
+        # operands (K, V) need none: masking selects -inf over their NaN scores.
+        tensormap_manager = tensormap_Vt_gmem = vt_desc_ptr = None
+        vt_desc_rows = Int32(0)  # the rows extent the CTA's V^T descriptor copy holds (0: none)
+        if const_expr(self.bound_paged_V):
+            tensormap_manager, tensormap_Vt_gmem, vt_desc_ptr = cta_tensormap_slot(
+                tensormap_workspace
+            )
+            tensormap_manager.init_tensormap_from_atom(tma_atom_Vt, tensormap_Vt_gmem, self.load_warp_id)
+            tensormap_manager.fence_tensormap_initialization()
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
@@ -1976,6 +2011,19 @@ class FlashAttentionMLAForwardSm100:
             num_n_blocks = n_block_max - n_block_min
             even_n_blocks = num_n_blocks % 2 == 0 and num_n_blocks > 0
             num_n_block_groups = cute.ceil_div(num_n_blocks, self.num_stages_S)
+            tail_start = Int32(0)
+            tail_rows = Int32(0)
+            if const_expr(self.bound_paged_V):
+                tail_start, tail_rows = paged_tail_rows(seqlen.seqlen_k, mVt_gmem.shape[1])
+                if n_block_max * self.tile_n <= tail_start:
+                    tail_rows = mVt_gmem.shape[1]  # this tile ends before the last page
+                if tail_rows < mVt_gmem.shape[1] and tail_rows != vt_desc_rows:
+                    vt_desc_rows = tail_rows
+                    tensormap_manager.update_tensormap(
+                        (bound_rows(mVt_gmem, tail_rows),), (tma_atom_Vt,),
+                        (tensormap_Vt_gmem,), self.load_warp_id, (None,),
+                    )
+                    acquire_tensormap(tensormap_manager, tensormap_Vt_gmem)
 
             # ==== Partition GMEM tensors ====
             # (seqlen_q, hdim or hdimv//2)
@@ -2153,8 +2201,10 @@ class FlashAttentionMLAForwardSm100:
                                 producer_state_V, block=block_next, split=split
                             )
                         # copy Vti gmem -> smem
-                        for split in cutlass.range_constexpr(self.num_hdimv_splits):
-                            producer_state_V = load_Vt(producer_state_V, block=block, split=split)
+                        producer_state_V = self._load_Vt_block(
+                            load_Vt, producer_state_V, block, n_block, tail_start, tail_rows,
+                            mVt_gmem, vt_desc_ptr,
+                        )
 
                 # ==== Epilogue ====
                 num_final_n_blocks = self.num_stages_S if even_n_blocks else self.num_stages_S - 1
@@ -2172,8 +2222,10 @@ class FlashAttentionMLAForwardSm100:
                                 producer_state_V, block=block_next, split=split
                             )
                     # copy Vti gmem -> smem
-                    for split in cutlass.range_constexpr(self.num_hdimv_splits):
-                        producer_state_V = load_Vt(producer_state_V, block=block, split=split)
+                    producer_state_V = self._load_Vt_block(
+                        load_Vt, producer_state_V, block, n_block, tail_start, tail_rows,
+                        mVt_gmem, vt_desc_ptr,
+                    )
 
             # Advance to next tile
             work_tile = tile_scheduler.advance_to_next_work()
@@ -2198,6 +2250,33 @@ class FlashAttentionMLAForwardSm100:
             return n_block
 
     @cute.jit
+    def _load_Vt_block(
+        self,
+        load_Vt: Callable,
+        producer_state: pipeline.PipelineState,
+        block: Int32,
+        n_block: Int32,
+        tail_start: Int32,
+        tail_rows: Int32,
+        mVt_gmem: Optional[cute.Tensor],
+        vt_desc_ptr: Optional[cute.Pointer],
+    ):
+        """All dv splits of one V^T block; a TMA page's partial last page through the bounded
+        descriptor (see load)."""
+        in_tail = False
+        if const_expr(self.bound_paged_V):
+            in_tail = n_block * self.tile_n >= tail_start and tail_rows < mVt_gmem.shape[1]
+        if in_tail:
+            for split in cutlass.range_constexpr(self.num_hdimv_splits):
+                producer_state = load_Vt(
+                    producer_state, block=block, split=split, tma_desc_ptr=vt_desc_ptr
+                )
+        else:
+            for split in cutlass.range_constexpr(self.num_hdimv_splits):
+                producer_state = load_Vt(producer_state, block=block, split=split)
+        return producer_state
+
+    @cute.jit
     def load_inner(
         self,
         tma_atom: cute.CopyAtom,
@@ -2207,6 +2286,7 @@ class FlashAttentionMLAForwardSm100:
         producer_state: pipeline.PipelineState,
         block: Optional[Int32] = None,
         split: Optional[Int32] = None,
+        tma_desc_ptr: Optional[cute.Pointer] = None,
     ):
         if const_expr(split is not None):
             tXgX = tXgX[(None, split, None)]
@@ -2218,7 +2298,10 @@ class FlashAttentionMLAForwardSm100:
             tXsX = tXsX[(None, stage)]
         load_pipeline.producer_acquire(producer_state)
         tma_bar_ptr = load_pipeline.producer_get_barrier(producer_state)
-        cute.copy(tma_atom, tXgX, tXsX, tma_bar_ptr=tma_bar_ptr)
+        if const_expr(tma_desc_ptr is not None):
+            cute.copy(tma_atom, tXgX, tXsX, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=tma_desc_ptr)
+        else:
+            cute.copy(tma_atom, tXgX, tXsX, tma_bar_ptr=tma_bar_ptr)
         producer_state.advance()
         return producer_state
 
