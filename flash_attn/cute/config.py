@@ -1881,8 +1881,24 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif device_capacity == 9 and inputs.mxfp8_path is None:
+        # SM90 SplitKV with the occupancy rule, except that a 2-way split stays unsplit. On H100
+        # SXM (132 SMs, decode, hd128, GQA 4) 2-way splits measured 0.94-1.17x against unsplit
+        # (GPU time, kernel + combine; slower at batch 8 from 16 to 66 N blocks): the combine
+        # costs about as much as the shorter loop saves. 3 or more splits measured 1.17-6.17x,
+        # eager and under CUDA-graph replay. Without CUDA graphs a split also adds the combine
+        # launch to the host time.
+        num_splits = (
+            1
+            if inputs.use_block_sparsity
+            or inputs.seqlen_k_per_split is not None
+            or inputs.has_caller_scheduler_metadata
+            else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
+        )
+        if num_splits == 2:
+            num_splits = 1
     elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM100/SM110 split automatically, and MXFP8 forward is unsplit.
+        # Only SM90 and SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)

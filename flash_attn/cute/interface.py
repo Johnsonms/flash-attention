@@ -3920,9 +3920,9 @@ def flash_attn_func(
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
     num_splits: KV splits. 1 (default) is unsplit; above 1 is supported on SM90 and SM100/SM110.
-        Below 1 picks the count automatically on SM100/SM110 and stays unsplit elsewhere. An
-        automatic count depends on the batch and the SM count, so output bits can change with
-        batch composition; pass 1 to avoid split-count-dependent output.
+        Below 1 picks the count automatically on SM90 and SM100/SM110 and stays unsplit
+        elsewhere. An automatic count depends on the batch and the SM count, so output bits can
+        change with batch composition; pass 1 to avoid split-count-dependent output.
 
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
         (FP8 then uses descale 1).
@@ -4038,9 +4038,9 @@ def flash_attn_varlen_func(
         page_table: (batch, max_num_pages_per_seq)
     
     num_splits: KV splits. 1 (default) is unsplit; above 1 is supported on SM90 and SM100/SM110.
-        Below 1 picks the count automatically on SM100/SM110 and stays unsplit elsewhere. An
-        automatic count depends on the batch and the SM count, so output bits can change with
-        batch composition; pass 1 to avoid split-count-dependent output.
+        Below 1 picks the count automatically on SM90 and SM100/SM110 and stays unsplit
+        elsewhere. An automatic count depends on the batch and the SM count, so output bits can
+        change with batch composition; pass 1 to avoid split-count-dependent output.
 
     Return:
        out: (total_q, nheads, hdim) or (batch, seqlen_q, nheads, hdim)

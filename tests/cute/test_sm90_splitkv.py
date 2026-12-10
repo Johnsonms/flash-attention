@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from flash_attn.cute import interface, utils
-from flash_attn.cute.config import select_fwd_config
+from flash_attn.cute.config import num_splits_heuristic, select_fwd_config
 from flash_attn.cute.interface import (
     _flash_attn_fwd,
     flash_attn_func,
@@ -132,6 +132,9 @@ def test_sm90_split_rejects_caller_metadata():
 @pytest.mark.parametrize(
     "d,dv,h,hk,sq,sk,causal,num_splits,expected",
     [
+        # auto, decode: the expected count follows the device SM count (16 and 33 on 132 SMs)
+        (128, 128, 32, 8, 1, 8448, True, 0, None),
+        (256, 256, 16, 4, 1, 8448, True, 0, None),
         (128, 128, 32, 8, 1, 8448, True, 3, 3),
         (256, 256, 16, 4, 1, 8448, True, 8, 8),
         (64, 64, 8, 8, 77, 3000, False, 5, 5),
@@ -156,6 +159,13 @@ def test_sm90_split_count_and_reference(
         )[:2]
     if is_fake_mode():
         return
+    if expected is None:
+        # One decode token with pack_gqa puts each KV head's query heads in one M block.
+        assert sq == 1 and sel["config"].pack_gqa
+        n_blocks = math.ceil(sk / sel["config"].tile_n)
+        expected = num_splits_heuristic(hk, sel["inputs"].num_sms, n_blocks, 128)
+        if expected == 2:  # SM90 keeps a 2-way split unsplit
+            expected = 1
     assert_split(sel, expected)
     check(out, lse, *reference(q, k, v, causal=causal), dtype)
 
@@ -519,3 +529,33 @@ def test_sm90_split_varlen_one_token_sequence():
         qa, qe, ka, ke = cu_q[i].item(), cu_q[i + 1].item(), cu_k[i].item(), cu_k[i + 1].item()
         ro, rl = reference(q[None, qa:qe], k[None, ka:ke], v[None, ka:ke], causal=True)
         check(out[None, qa:qe], lse[:, qa:qe][None], ro, rl, torch.bfloat16)
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_sm90_auto_split_cuda_graph_replay_shorter_lengths():
+    """The automatic count is chosen at capture (16K context) and reused at replay with shorter
+    seqused_k: the splits past a sequence's end are empty and the combine ignores them."""
+    torch.manual_seed(0)
+    b, max_k, h, hk = 2, 16384, 32, 8
+    q, k, v = rand(b, 1, h, 128), rand(b, max_k, hk, 128), rand(b, max_k, hk, 128)
+    used_k = torch.full((b,), max_k, device="cuda", dtype=torch.int32)
+    with selected_config() as sel:
+        _flash_attn_fwd(q, k, v, seqused_k=used_k, num_splits=0)  # compile outside the capture
+    if is_fake_mode():
+        return
+    captured = sel["config"].num_splits
+    assert captured > 4
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        out, lse = _flash_attn_fwd(q, k, v, seqused_k=used_k, num_splits=0, return_lse=True)[:2]
+    torch.cuda.current_stream().wait_stream(stream)
+    for lens in ([512, 1024], [1, 8192], [max_k, 300]):
+        used_k.copy_(torch.tensor(lens, device="cuda", dtype=torch.int32))
+        q.copy_(rand(*q.shape))
+        graph.replay()
+        torch.cuda.synchronize()
+        for i, n in enumerate(lens):
+            ro, rl = reference(q[i : i + 1], k[i : i + 1, :n], v[i : i + 1, :n])
+            check(out[i : i + 1], lse[i : i + 1], ro, rl, torch.bfloat16)

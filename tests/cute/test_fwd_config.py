@@ -332,8 +332,15 @@ def test_explicit_dynamic_varlen_config_validation(changes, match):
         (_DECODE, 128, 128),
         ({**_DECODE, "max_seqlen_k": 8192}, 64, 128),
         ({"requested_num_splits": None}, 1, 128),
-        # Only SM100/SM110 implement SplitKV.
-        ({**_DECODE, "device_arch": 90}, 1, 128),
+        # SM90 uses the same occupancy rule; SM80 and SM120 do not split.
+        ({**_DECODE, "device_arch": 90}, 128, 128),
+        # SM90: block sparsity stays unsplit (control: also 1 on main).
+        ({**_DECODE, "device_arch": 90, "use_block_sparsity": True}, 1, 128),
+        # SM90: a 4-way split is kept; a 2-way split stays unsplit, short or long KV (control:
+        # also 1 on main).
+        ({**_DECODE, "device_arch": 90, "num_heads": 33, "num_heads_kv": 33, "max_seqlen_k": 1024}, 4, 128),
+        ({**_DECODE, "device_arch": 90, "num_heads": 66, "num_heads_kv": 66, "max_seqlen_k": 8192}, 1, 128),
+        ({**_DECODE, "device_arch": 80}, 1, 64),
         # Diff-head SplitKV reselects: tile_n=64 for long KV, no split for short KV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, 128, 64),
         ({**_DECODE, **_HD192, "requested_num_splits": 4, "max_seqlen_k": 1024}, 1, 128),
