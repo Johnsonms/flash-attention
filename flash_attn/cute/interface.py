@@ -3897,35 +3897,60 @@ def _validate_gather_bwd_kwargs(
     return gather_bwd_token_chunk
 
 
-def _validate_public_out(out, q, qv, v, scales, grad_inputs):
-    """Check a caller's out= buffer at the public entry point, with exceptions that name the
-    mismatch (the internal checks are asserts). Alignment is still checked internally."""
+def _validate_public_out(out, q, k, v, qv, scales, grad_inputs):
+    """Check a caller's out= buffer at the public entry point. Raises TypeError / ValueError /
+    RuntimeError that name the problem (not asserts, which python -O strips)."""
     if out is None:
         return
     if not isinstance(out, torch.Tensor):
         raise TypeError(f"out must be a torch.Tensor or None, got {type(out).__name__}")
-    if torch.is_grad_enabled() and (
-        out.requires_grad or any(t is not None and t.requires_grad for t in grad_inputs)
-    ):
+    if out.requires_grad:
+        # mark_dirty on a leaf that requires grad would hand back a different tensor object.
+        raise RuntimeError("out must not require grad (out= is inference-only)")
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in grad_inputs):
         raise RuntimeError(
             "out= does not support automatic differentiation: call without out=, "
             "or under torch.no_grad() / torch.inference_mode()"
         )
-    q = q if q is not None else qv  # absorbed MLA may pass only qv
-    expected_shape = (*q.shape[:-1], v.shape[-1])
+    # The query the forward actually uses: shared-KV MLA (k is v, hdim 512) runs on qv, or on q
+    # when qv is None; absorbed MLA may pass q=None.
+    if k is v and v.shape[-1] == 512:
+        q_eff = qv if qv is not None else q
+    else:
+        q_eff = q if q is not None else qv
+    expected_shape = (*q_eff.shape[:-1], v.shape[-1])
     if tuple(out.shape) != expected_shape:
         raise ValueError(f"out has shape {tuple(out.shape)}, expected {expected_shape}")
     is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    expected_dtype = torch.bfloat16 if is_fp8 or isinstance(scales, BlockScales) else q.dtype
+    expected_dtype = torch.bfloat16 if is_fp8 or isinstance(scales, BlockScales) else q_eff.dtype
     if out.dtype != expected_dtype:
         raise ValueError(f"out has dtype {out.dtype}, expected {expected_dtype}")
-    if out.device != q.device:
-        raise ValueError(f"out is on {out.device}, expected {q.device} (the device of q)")
-    if out.stride(-1) != 1 or 0 in out.stride():
+    if out.device != q_eff.device:
+        raise ValueError(f"out is on {out.device}, expected {q_eff.device} (the device of q)")
+    strides = out.stride()
+    if strides[-1] != 1 or 0 in strides:
         raise ValueError(
-            f"out must have a contiguous last dimension and no broadcast dimensions, "
-            f"got strides {out.stride()}"
+            "out must have a contiguous last dimension and no broadcast dimensions, "
+            f"got strides {strides}"
         )
+    align_bytes = 32 if v.shape[-1] == 512 else 16
+    if out.data_ptr() % align_bytes != 0:
+        raise ValueError(f"out's data pointer must be {align_bytes}-byte aligned")
+    stride_align = max(1, align_bytes // out.element_size())
+    if out.numel() > 0 and not out.is_contiguous():
+        if any(st % stride_align for st, n in zip(strides[:-1], out.shape[:-1]) if n > 1):
+            raise ValueError(
+                f"out's strides {strides} must be multiples of {stride_align} elements "
+                f"({align_bytes} bytes) in every dimension but the last"
+            )
+        # No two elements may share memory: ordered by stride, each stride must cover the
+        # extent of the dimensions inside it (padding allowed, overlap not).
+        dims = sorted((st, n) for st, n in zip(strides, out.shape) if n > 1)
+        extent = 1
+        for st, n in dims:
+            if st < extent:
+                raise ValueError(f"out's strides {strides} make its elements overlap")
+            extent = st * n
 
 
 def flash_attn_func(
@@ -3975,17 +4000,20 @@ def flash_attn_func(
         attention.
 
     out: optional preallocated output, (batch, seqlen_q, nheads, hdim_v), with the output dtype
-        (q's dtype; bf16 for FP8 or MXFP8 inputs) on q's device, last dimension contiguous and
-        16-byte aligned (32-byte for hdim_v 512); other strides may be padded. The result is
-        written into it and it is returned as the first output, so a CUDA graph can capture
-        the call with a fixed output address. It must not overlap any input. out= is
-        inference-only: it raises when autograd would record the call (an input requires grad
-        and grad mode is on), as torch's out= functions do.
+        (q's dtype; bf16 for FP8 or MXFP8 inputs) on q's device (qv's for shared-KV MLA). The
+        last dimension is contiguous and the pointer 16-byte aligned (32-byte for hdim_v 512);
+        other strides may be padded but must be multiples of that alignment, and no two
+        elements may overlap. The result is written into it and it is returned as the first
+        output, so a CUDA graph can capture the call with a fixed output address. It must not
+        overlap any input, and must not itself require grad. out= is inference-only: it raises
+        when autograd would record the call (q, k, v, qv or learnable_sink requires grad and
+        grad mode is on), as torch's out= functions do. The LSE (return_lse) and split-KV
+        workspaces are still allocated per call.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
-    _validate_public_out(out, q, qv, v, scales, (q, k, v, qv, learnable_sink))
+    _validate_public_out(out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink))
     if (
         gather_bwd_token_chunk is not None
         and q.dim() == 4
@@ -4154,12 +4182,16 @@ def flash_attn_varlen_func(
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
         support only dense attention, through flash_attn_func.
     out: optional preallocated output, shaped like the returned out ((total_q, nheads, hdim_v)
-        or (batch, seqlen_q, nheads, hdim_v)), with the output dtype (q's dtype; bf16 for FP8)
-        on q's device, last dimension contiguous and 16-byte aligned (32-byte for hdim_v 512);
-        other strides may be padded. The result is written into it and it is returned as the
-        first output, so a CUDA graph can capture the call with a fixed output address. It must
-        not overlap any input. out= is inference-only: it raises when autograd would record
-        the call (an input requires grad and grad mode is on), as torch's out= functions do.
+        or (batch, seqlen_q, nheads, hdim_v)), with the output dtype (q's dtype, or qv's when
+        q is None or for shared-KV MLA; bf16 for FP8) on the same device. The last dimension
+        is contiguous and the pointer 16-byte aligned (32-byte for hdim_v 512); other strides
+        may be padded but must be multiples of that alignment, and no two elements may overlap.
+        The result is written into it and it is returned as the first output, so a CUDA graph
+        can capture the call with a fixed output address. It must not overlap any input, and
+        must not itself require grad. out= is inference-only: it raises when autograd would
+        record the call (q, k, v, qv or learnable_sink requires grad and grad mode is on), as
+        torch's out= functions do. The LSE (return_lse) and split-KV workspaces are still
+        allocated per call.
     """
     if isinstance(scales, BlockScales):
         raise NotImplementedError(
@@ -4168,7 +4200,7 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
-    _validate_public_out(out, q, qv, v, scales, (q, k, v, qv, learnable_sink))
+    _validate_public_out(out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink))
     return FlashAttnVarlenFunc.apply(
         q,
         k,
