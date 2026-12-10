@@ -1249,3 +1249,17 @@ def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
     few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
     causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
     assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, _HD128, _HD256, _DECODE, _SEMAPHORE, dict(device_arch=90), dict(device_arch=103, **_DECODE)],
+    ids=["base", "hd128", "hd256", "decode", "semaphore", "sm90", "sm103_decode"],
+)
+def test_fwd_compile_key_config_is_the_cached_codegen_config(changes):
+    """The compile-key config equals the uncached expression it replaces, and repeated calls reuse
+    one object (no dataclasses.replace per call)."""
+    config = select_fwd_config(make_inputs(**changes))
+    expected = replace(interface.fwd_codegen_config(config), use_dynamic_varlen=False)
+    assert interface._fwd_compile_key_config(config) == expected
+    assert interface._fwd_compile_key_config(config) is interface._fwd_compile_key_config(config)
