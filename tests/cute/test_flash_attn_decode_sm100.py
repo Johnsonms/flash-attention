@@ -89,6 +89,7 @@ def check(
     mask=False,
     bias=None,
     poison=False,
+    sink=None,
     **kwargs,
 ):
     """Run the forward once and, outside fake mode, compare O/LSE with the oracle."""
@@ -109,6 +110,7 @@ def check(
         softcap=softcap,
         softmax_scale=softmax_scale,
         return_lse=True,
+        learnable_sink=sink,
         **kwargs,
     )
     if is_fake_mode():
@@ -130,6 +132,7 @@ def check(
         window=window,
         softcap=softcap,
         softmax_scale=softmax_scale,
+        learnable_sink=sink,
     )
     assert_decode_close(o, lse, ref)
     return o, lse
@@ -867,3 +870,186 @@ def test_per_sequence_splits_past_grid_limit():
         return
     ref = decode_reference(q, k[:, :4096], v[:, :4096], seqused=used)
     assert_decode_close(o, lse, ref)
+
+
+# ---------------------------------------------------------------------------------------------
+# learnable_sink (gpt-oss style): one natural-log logit per query head, no value vector.
+# Split 0 owns the sink; an empty split 0 or fully masked head gives O = 0 and LSE = sink.
+
+
+def make_sink(num_heads, *, dtype=torch.bfloat16, seed=3):
+    """Per-head sinks around the score range, plus edge heads: -inf (no sink), +30 (the sink
+    dominates every score, so O ~ 0 and the running max moves to the sink) and 0."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    sink = torch.empty(num_heads, device="cuda").uniform_(-3.0, 6.0, generator=g)
+    sink[0] = float("-inf")
+    if num_heads > 1:
+        sink[1] = 30.0
+    if num_heads > 2:
+        sink[2] = 0.0
+    return sink.to(dtype)
+
+
+def run_standard(monkeypatch, *args, **kwargs):
+    """The same forward on the standard (generic) SM100 kernel, the pre-change sink path."""
+    monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "standard")
+    try:
+        return _flash_attn_fwd(*args, **kwargs)
+    finally:
+        monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "swapab")
+
+
+def assert_matches_standard(o, lse, o_std, lse_std):
+    torch.testing.assert_close(o.float(), o_std.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, lse_std, atol=2e-4, rtol=0)
+
+
+SINK_DENSE_CASES = [
+    (dims, ratio, ns, window)
+    for dims in [(64, 64), (128, 128)]
+    for ratio in [8, 16]
+    for ns in [1, 3, 0]
+    for window in [None, 300]
+]
+
+
+@pytest.mark.parametrize(
+    "dims,ratio,ns,window",
+    [
+        pytest.param(d, r, n, w, id=f"hd{d[0]}-gqa{r}-ns{n}-win{w}")
+        for d, r, n, w in SINK_DENSE_CASES
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_dense(dims, ratio, ns, window, monkeypatch):
+    q, k, v = decode_inputs(*dims, ratio=ratio, length=1500, batch=3)
+    used = torch.tensor([1500, 0, 513], device="cuda", dtype=torch.int32)  # entry 1: no keys
+    sink = make_sink(q.shape[2])
+    o, lse = check(q, k, v, ns=ns, used=used, window=window, sink=sink)
+    o_std, lse_std, *_ = run_standard(
+        monkeypatch, q, k, v, num_splits=ns, seqused_k=used, window_size_left=window,
+        learnable_sink=sink, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    assert_matches_standard(o, lse, o_std, lse_std)
+    # Entry 1 has no keys: O = 0 and LSE = sink (heads without a sink: -inf).
+    assert torch.count_nonzero(o[1]) == 0
+    torch.testing.assert_close(lse[1, :, 0], sink.float(), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("ns", [1, 3, 0])
+@pytest.mark.parametrize("ratio", [8, 16])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128)], ids=["hd64", "hd128"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_paged(dims, ratio, ns, monkeypatch):
+    """128-token pages (vLLM/SGLang block 128), permuted and shared pages, poisoned tails."""
+    page = 128
+    torch.manual_seed(11)
+    dq, dv = dims
+    q = torch.randn(2, 1, 2 * ratio, dq, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(9, page, 4, dq, device="cuda", dtype=torch.bfloat16)[:, :, ::2]
+    v = torch.randn(9, page, 4, dv, device="cuda", dtype=torch.bfloat16)[:, :, ::2]
+    table = torch.tensor([[7, 2, 5], [1, 7, 3]], device="cuda", dtype=torch.int32)
+    used = torch.tensor([page + 17, 3 * page - 9], device="cuda", dtype=torch.int32)
+    sink = make_sink(q.shape[2], seed=5)
+    o, lse = check(q, k, v, ns=ns, used=used, page_table=table, poison=True, sink=sink)
+    o_std, lse_std, *_ = run_standard(
+        monkeypatch, q, k, v, num_splits=ns, seqused_k=used, page_table=table,
+        learnable_sink=sink, return_lse=True,
+    )
+    if is_fake_mode():
+        return
+    assert_matches_standard(o, lse, o_std, lse_std)
+
+
+@pytest.mark.parametrize("window", [None, 200])
+@pytest.mark.parametrize("ns", [1, 3, 0])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_varlen_paged(ns, window):
+    """Serving-style varlen decode with sinks: rank-3 Q, 128-token pages, a sequence with no
+    query token and a padding token (neither written), short-capacity split combine."""
+    for dims in [(64, 64), (128, 128)]:
+        q, q_var, k, v, table, used, cu, rows = varlen_paged_inputs(dims)
+        sink = make_sink(q.shape[2], seed=7)
+        out = torch.full_like(q_var, 7.0)
+        _, lse, *_ = _flash_attn_fwd(
+            q_var, k, v, cu_seqlens_q=cu, max_seqlen_q=1, page_table=table, seqused_k=used,
+            num_splits=ns, out=out, return_lse=True, learnable_sink=sink, window_size_left=window,
+        )
+        if is_fake_mode():
+            continue
+        ref = decode_reference(
+            q, k, v, page_table=table, seqused=used, learnable_sink=sink, window=window
+        )
+        ref = ref._replace(out=ref.out[rows], lse=ref.lse[rows], out_pt=ref.out_pt[rows])
+        assert_decode_close(out[:3, None], lse[:, :3].T[:, :, None], ref)
+        assert torch.all(out[3] == 7.0)
+
+
+@pytest.mark.parametrize("ns", [1, 8])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_fp32_and_oversplit(ns):
+    """fp32 sinks; with ns=8 at 600 keys most splits are empty and only split 0 owns the sink."""
+    q, k, v = decode_inputs(64, 64, ratio=8, length=600, batch=2)
+    sink = make_sink(q.shape[2], dtype=torch.float32, seed=9)
+    check(q, k, v, ns=ns, sink=sink)
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_selects_swapab(monkeypatch):
+    """Auto selection now takes SwapAB for a sink decode it supports (page 128)."""
+    configs = record_fwd_configs(monkeypatch)
+    monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "auto")
+    q, k, v = decode_inputs(64, 64, ratio=8, length=8192, batch=4, heads_kv=8)
+    _flash_attn_fwd(q, k, v, learnable_sink=make_sink(q.shape[2]), num_splits=0)
+    assert configs and configs[-1].use_swapab
+
+
+@pytest.mark.parametrize("kv_layout", ["paged128", "dense"])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_per_sequence_splits(kv_layout, combine_split_counts):
+    """Per-sequence split counts (capacity >= per_sequence_min_capacity) with sinks: each row's
+    split 0 owns the sink whatever its count; the row without keys gives O = 0, LSE = sink."""
+    q, k, v, table, used = RAGGED_KV_LAYOUTS[kv_layout](RAGGED_LENGTHS)
+    sink = make_sink(q.shape[2], seed=13)
+    o, lse, *_ = _flash_attn_fwd(
+        q, k, v, page_table=table, seqused_k=used, num_splits=0, return_lse=True,
+        learnable_sink=sink,
+    )
+    if is_fake_mode():
+        return
+    ref = decode_reference(q, k, v, page_table=table, seqused=used, learnable_sink=sink)
+    assert_decode_close(o, lse, ref)
+    counts = combine_split_counts[-1].tolist()
+    assert counts[0] == 1 and counts[4] > 1
+    assert torch.count_nonzero(o[0]) == 0
+    torch.testing.assert_close(lse[0, :, 0], sink.float(), atol=1e-4, rtol=0)
+
+
+# GQA packings the policy admits beyond 8/16 (a padded non-power-of-two tile_hq, the maximum
+# ratio 32, MHA) and the other admitted head dims, one fp16 case each.
+SINK_SHAPE_CASES = [
+    ((64, 64), 3, torch.bfloat16),
+    ((128, 128), 6, torch.bfloat16),
+    ((64, 64), 32, torch.bfloat16),
+    ((128, 128), 1, torch.bfloat16),
+    ((256, 256), 8, torch.bfloat16),
+    ((256, 256), 3, torch.float16),
+    ((96, 96), 6, torch.bfloat16),
+    ((128, 64), 8, torch.bfloat16),
+    ((128, 128), 3, torch.float16),
+]
+
+
+@pytest.mark.parametrize("ns", [1, 3])
+@pytest.mark.parametrize(
+    "dims,ratio,dtype",
+    [pytest.param(d, r, t, id=f"hd{d[0]}x{d[1]}-gqa{r}-{str(t)[6:]}") for d, r, t in SINK_SHAPE_CASES],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_gqa_and_head_dims(dims, ratio, dtype, ns):
+    q, k, v = decode_inputs(*dims, ratio=ratio, length=1100, batch=3, heads_kv=3, dtype=dtype)
+    used = torch.tensor([1100, 0, 300], device="cuda", dtype=torch.int32)
+    sink = make_sink(q.shape[2], dtype=dtype, seed=ratio)
+    check(q, k, v, ns=ns, used=used, sink=sink)

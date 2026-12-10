@@ -1482,6 +1482,15 @@ class SwapABPolicy:
     # lengths, so large (vLLM-style) page tables never take this rule.
     short_kv_max_tokens: int = 512
     short_kv_min_heads: int = 512
+    # Automatic selection also keeps the standard kernel for hd64 sliding windows shorter than one
+    # 256-token KV block (gpt-oss SWA layers: window 128, 64/8 heads): the window touches one or two
+    # blocks, so SwapAB's per-CTA fixed cost dominates. Scope: bf16, 64 query / 8 KV heads, 128-token
+    # pages, varlen Q, ctx 8192, batch 1-128, with and without learnable_sink. B200 (SM100): SwapAB
+    # was 1.10-2.27x slower at windows 127 and 255 (equal at batch 32, window 255). B300 (SM103):
+    # 1.08-2.59x slower at windows 127 and 255. hd128 (32/8 heads) crosses over per batch and is not
+    # covered. A SwapAB request still overrides the rule.
+    short_window_head_dim: int = 64
+    short_window_device_archs: tuple[int, ...] = (100, 103)
 
     def supports_head_dims(self, head_dim: int, head_dim_v: int) -> bool:
         """Tested and benchmarked head dims. Adding a shape needs tests and a decode benchmark."""
@@ -1535,7 +1544,6 @@ class SwapABPolicy:
         unsupported = {
             "cu_seqlens_k": inputs.has_cu_seqlens_k,
             "seqused_q": inputs.has_seqused_q,
-            "learnable_sink": inputs.has_learnable_sink,
             "block_sparse_tensors": inputs.use_block_sparsity,
             "aux_scalars": inputs.has_aux_scalars,
             "scheduler_metadata": inputs.has_caller_scheduler_metadata,
@@ -1578,12 +1586,21 @@ class SwapABPolicy:
         return inputs.max_seqlen_k if inputs.seqlen_k_capacity is None else inputs.seqlen_k_capacity
 
     def slower_than_standard(self, inputs: FwdHeuristicInputs) -> bool:
-        """Measured SwapAB losses that automatic selection avoids; see short_kv_max_tokens."""
-        return (
+        """Measured SwapAB losses that automatic selection avoids; see short_kv_max_tokens and
+        short_window_head_dim."""
+        short_kv = (
             max(inputs.head_dim, inputs.head_dim_v) <= 128
             and self.seqlen_k_capacity(inputs) <= self.short_kv_max_tokens
             and inputs.batch_size * inputs.num_heads_kv >= self.short_kv_min_heads
         )
+        short_window = (
+            inputs.device_arch in self.short_window_device_archs
+            and inputs.head_dim == inputs.head_dim_v == self.short_window_head_dim
+            and inputs.local
+            and inputs.window_size_left is not None
+            and 0 <= inputs.window_size_left < self.tile_n
+        )
+        return short_kv or short_window
 
     def per_sequence_splits(self, inputs: FwdHeuristicInputs) -> bool:
         """Whether SwapAB takes per-sequence split counts from the prepare-scheduler kernel.

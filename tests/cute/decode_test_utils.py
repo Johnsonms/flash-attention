@@ -134,6 +134,7 @@ def decode_reference(
     window=None,
     softcap=0.0,
     softmax_scale=None,
+    learnable_sink=None,
 ):
     """Independent oracle for single-query attention built on ``attention_ref``.
 
@@ -141,7 +142,8 @@ def decode_reference(
     ``seqused`` truncates each batch entry; ``keep`` is a bool key mask of shape (batch, seqlen_k) or (batch, heads, seqlen_k); ``bias`` is an fp32
     additive score term of shape (batch, heads, seqlen_k); ``window`` is the left window
     relative to the last used token. K/V past ``seqused`` are zeroed so NaN poison in logically
-    unused storage cannot reach the oracle. Fully masked rows have zero output and -inf LSE.
+    unused storage cannot reach the oracle. Fully masked rows have zero output and -inf LSE
+    (LSE = sink with ``learnable_sink``, one natural-log logit per query head).
     """
     if page_table is not None:
         k = k[page_table.long()].flatten(1, 2)
@@ -168,9 +170,13 @@ def decode_reference(
         causal=causal,
         window_size=(window, None),
         softcap=softcap or 0.0,
+        learnable_sink=learnable_sink,
     )
     out, _, lse = attention_ref(q, k.float(), v.float(), return_lse=True, **kwargs)
     out_pt, _ = attention_ref(q.to(v.dtype), k, v, upcast=False, **kwargs)
+    if learnable_sink is not None:
+        # attention_ref's sink path gives NaN for a fully masked row whose sink is -inf.
+        lse = torch.where(lse.isnan(), -math.inf, lse)
     empty = torch.isneginf(lse).transpose(1, 2)[..., None]  # (batch, 1, heads, 1)
     return DecodeReference(
         out.masked_fill(empty, 0.0), lse, out_pt.masked_fill(empty, 0.0)
