@@ -4,6 +4,8 @@ import math
 import hashlib
 import inspect
 import os
+import sys
+import types
 from functools import cache, partial
 from typing import Type, Callable, Optional, Tuple, overload, NamedTuple
 
@@ -17,7 +19,7 @@ from cutlass._mlir.dialects import nvvm, llvm
 from cutlass.cute.runtime import from_dlpack
 
 
-_MIXER_ATTRS = ("__vec_size__",)
+_MIXER_ATTRS = ("__vec_size__", "__kv_bounds__")
 
 
 class AuxData(NamedTuple):
@@ -151,21 +153,186 @@ def _get_bwd_tile_n_override() -> Optional[int]:
     return tile_n
 
 
-def _compute_base_hash(func: Callable) -> str:
+def _const_key(value) -> bytes:
+    """Process-independent key for a code object constant: nested code objects (lambdas,
+    comprehensions, inner functions) recursively, frozensets in sorted order (their iteration
+    order follows the per-process string hash seed)."""
+    if isinstance(value, types.CodeType):
+        return b"code:" + _code_key(value)
+    if isinstance(value, (tuple, frozenset)):
+        items = [_const_key(v) for v in value]
+        if isinstance(value, frozenset):
+            items.sort()
+        return f"{type(value).__name__}(".encode() + b",".join(items) + b")"
+    return f"{type(value).__name__}:{value!r}".encode()
+
+
+def _code_key(code: types.CodeType) -> bytes:
+    """Fingerprint of a code object: bytecode, constants and the global / attribute names it
+    reads. inspect.getsource cannot tell apart two lambdas on one source line and cannot read
+    exec-generated code; their bytecode alone does not hold their constants (x + 1 vs x + 2)."""
+    hasher = hashlib.sha256(code.co_code)
+    hasher.update(b"consts(" + b",".join(_const_key(c) for c in code.co_consts) + b")")
+    hasher.update(f"names={code.co_names!r}".encode())
+    # The bytecode refers to arguments and cells by index: (a, b) and (b, a) with the same body
+    # compute different things.
+    hasher.update(
+        f"vars={code.co_varnames!r};free={code.co_freevars!r};"
+        f"args={code.co_argcount},{code.co_posonlyargcount},{code.co_kwonlyargcount};"
+        f"flags={code.co_flags}".encode()
+    )
+    return hasher.hexdigest().encode()
+
+
+def _plain_constant_key(value) -> Optional[str]:
+    """Process-independent key for a plain constant (exactly bool / int / float / str / None, or
+    a tuple of these), None for anything else. Exact types: a subclass may have an
+    address-bearing repr. Ints in hex: str() of a huge int hits Python's digit limit."""
+    kind = type(value)
+    if kind is int:
+        return hex(value)
+    if value is None or kind in (bool, float, str):
+        return repr(value)
+    if kind is tuple:
+        items = [_plain_constant_key(v) for v in value]
+        if all(item is not None for item in items):
+            return "(" + ",".join(items) + ",)"
+    return None
+
+
+def _global_names(code: types.CodeType) -> set:
+    """Names code may read as globals: its own co_names and those of the code objects nested in
+    it (lambdas, comprehensions, inner functions), which share the function's globals."""
+    names = set(code.co_names)
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _global_names(const)
+    return names
+
+
+def _globals_key(func, code: types.CodeType) -> bytes:
+    """Values of the plain-constant globals the code (or code nested in it) reads: x + LIMIT
+    with LIMIT 1 vs 2. Other globals (modules, functions, classes) are keyed by name only (the
+    names are in the code key)."""
+    namespace = getattr(func, "__globals__", None) or {}
+    parts = []
+    for name in sorted(_global_names(code)):
+        if name in namespace:
+            key = _plain_constant_key(namespace[name])
+            if key is not None:
+                parts.append(_frame(f"{name}={key}"))
+    return ("globals(" + "".join(parts) + ")").encode()
+
+
+def _source_code(func) -> Optional[types.CodeType]:
+    """func's code as written. Tracing a @cute.jit function replaces its __code__ with the
+    preprocessed code and keeps the original in _original_code; keying the original keeps the
+    key the same before and after a trace."""
+    code = getattr(func, "_original_code", None)
+    if not isinstance(code, types.CodeType):
+        code = getattr(func, "__code__", None)
+    return code if isinstance(code, types.CodeType) else None
+
+
+def _closure_value_key(value, seen: tuple) -> str:
+    """Process-independent key for a captured value. The repr of a function, class or module
+    holds its address, which would make the compile key (and the disk cache entry) differ in
+    every process: name module-level ones, and hash nested, lambda, exec-generated and decorator
+    wrapper functions by their code and captures.
+    seen is the path of ids of the functions being hashed further up, root first: a captured
+    function on it (a self- or mutually recursive helper) gets a placeholder naming its position
+    on the path instead of a hash, which would recurse forever. The position, not the name, so
+    two cycles that close on different ancestors of the same name differ."""
+    if isinstance(value, types.ModuleType):
+        # The file tells apart same-named modules of two installs sharing one cache.
+        return f"module:{value.__name__}:{getattr(value, '__file__', None)}"
+    if isinstance(value, type):
+        return f"type:{value.__module__}.{value.__qualname__}"
+    base = getattr(value, "__wrapped__", value)
+    if isinstance(value, types.FunctionType) and base is not value:
+        # A decorator's wrapper (functools.wraps copies the wrapped name): key the wrapper's own
+        # code and captures too, so deco(2)(helper) and deco(3)(helper) differ.
+        if id(value) in seen:
+            return f"fn:cycle:{seen.index(id(value))}"
+        inner = seen + (id(value),)
+        code = _source_code(value)
+        hasher = hashlib.sha256(_code_key(code))
+        hasher.update(_globals_key(value, code))
+        hasher.update(_frame(_closure_value_key(base, inner)).encode())
+        for cell in value.__closure__ or ():
+            try:
+                hasher.update(_frame(_closure_value_key(cell.cell_contents, inner)).encode())
+            except ValueError:  # a cell not yet assigned
+                hasher.update(_frame("cell:empty").encode())
+        for attr in ("__defaults__", "__kwdefaults__"):
+            values = getattr(value, attr, None)
+            if values is not None:
+                hasher.update(f"{attr}={_defaults_key(values, inner)}".encode())
+        return f"wrapper:{hasher.hexdigest()}"
+    if isinstance(base, types.FunctionType):
+        if id(base) in seen:
+            return f"fn:cycle:{seen.index(id(base))}"
+        # Key by code and captures. A module-level name alone is not enough: the disk cache
+        # outlives the process, and the helper's code can change under the same name.
+        code_key = hash_callable(value, set_cute_hash=False, _seen=seen, _use_memo=False)
+        if _named_by_module(base):
+            return f"fn:{base.__module__}.{base.__qualname__}:{code_key}"
+        # nested functions, lambdas, exec-generated helpers: no name tells them apart
+        return f"fn:{code_key}"
+    return repr(value)
+
+
+def _frame(text: str) -> str:
+    """Length-prefixed, so joined parts cannot run into each other ("a,1" + "2" vs "a" + "1,2")."""
+    return f"{len(text)}:{text}"
+
+
+def _defaults_key(values, seen: tuple) -> str:
+    """Process-independent key for __defaults__ / __kwdefaults__: each value as a captured
+    value, so a default that is a function or class does not put its address in the key."""
+    if isinstance(values, dict):
+        return "".join(
+            _frame(k) + _frame(_closure_value_key(v, seen)) for k, v in sorted(values.items())
+        )
+    return "".join(_frame(_closure_value_key(v, seen)) for v in values)
+
+
+def _named_by_module(func: types.FunctionType) -> bool:
+    """Whether module.qualname resolves to func (or to a decorator wrapping it), so the name
+    identifies it. False for nested functions and lambdas, and for exec-generated or
+    rebound functions, whose names say nothing about their code."""
+    obj = sys.modules.get(func.__module__)
+    for part in func.__qualname__.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return False
+    return obj is func or getattr(obj, "__wrapped__", None) is func
+
+
+def _compute_base_hash(func: Callable, _seen: tuple = ()) -> str:
     """Compute a hash from callable code and captured compile-time values."""
+    seen = _seen + (id(func),)
+    code = _source_code(func)
     try:
-        data = inspect.getsource(func).encode()
+        data = inspect.getsource(code if code is not None else func).encode()
     except (OSError, TypeError):
-        if hasattr(func, "__code__") and func.__code__ is not None:
-            data = func.__code__.co_code
-        else:
-            data = repr(func).encode()
+        data = b"" if code is not None else repr(func).encode()
 
     hasher = hashlib.sha256(data)
+    if code is not None:
+        # The source misses what tells same-line lambdas apart, and exec-generated code has none.
+        hasher.update(_code_key(code))
+        hasher.update(_globals_key(func, code))
 
     if hasattr(func, "__closure__") and func.__closure__ is not None:
         for cell in func.__closure__:
-            hasher.update(repr(cell.cell_contents).encode())
+            try:
+                contents = cell.cell_contents
+            except ValueError:  # a cell not yet assigned
+                hasher.update(_frame("cell:empty").encode())
+                continue
+            # Framed: unframed parts can run into each other ("fn:cycle:1" + "12").
+            hasher.update(_frame(_closure_value_key(contents, seen)).encode())
 
     # Factory-generated score/mask modifiers often capture specialization values
     # as defaults instead of closure cells. Those values affect generated code and
@@ -174,34 +341,53 @@ def _compute_base_hash(func: Callable) -> str:
         values = getattr(func, attr, None)
         if values is not None:
             hasher.update(attr.encode())
-            hasher.update(repr(values).encode())
+            hasher.update(_defaults_key(values, seen).encode())
 
     return hasher.hexdigest()
 
 
 def hash_callable(
-    func: Callable, mixer_attrs: Tuple[str] = _MIXER_ATTRS, set_cute_hash: bool = True
+    func: Callable,
+    mixer_attrs: Tuple[str] = _MIXER_ATTRS,
+    set_cute_hash: bool = True,
+    _seen: tuple = (),
+    _use_memo: bool = True,
 ) -> str:
     """Hash a callable based on its code and captured compile-time values.
     Fast-path: if the callable (or its __wrapped__ base) has a ``__cute_hash__``
     attribute, that value is returned immediately as the base hash, then
     metadata dunders are mixed in to produce the final dict-key hash.
     set_cute_hash: whether or not to set func.__cute_hash__
+    _seen: internal; path of ids of the functions being hashed by the callers (cycle guard)
+    _use_memo: internal; False skips a __cute_hash__ that hash_callable itself memoized (a
+        caller-set __cute_hash__ is always used). A nested function's memoized hash was computed
+        from another root, where a cycle may have cut it at a different place: reusing it would
+        make the key depend on which mask was hashed first.
     """
+
+    def known_hash(obj):
+        if not hasattr(obj, "__cute_hash__"):
+            return None
+        # hash_callable's own memo: _cute_hash_memoized holds the value it stored, so a
+        # __cute_hash__ the caller set (before or after) is not mistaken for it. A caller that
+        # assigns exactly the generated value is treated as not overriding (no effect).
+        if not _use_memo and getattr(obj, "_cute_hash_memoized", None) == obj.__cute_hash__:
+            return None
+        return obj.__cute_hash__
+
     # Resolve base hash
-    if hasattr(func, "__cute_hash__"):
-        base_hash = func.__cute_hash__
-    else:
+    base_hash = known_hash(func)
+    if base_hash is None:
         # Unwrap decorated functions (e.g., cute.jit wrappers).
         base_func = getattr(func, "__wrapped__", func)
 
-        if hasattr(base_func, "__cute_hash__"):
-            base_hash = base_func.__cute_hash__
-        else:
-            base_hash = _compute_base_hash(base_func)
+        base_hash = known_hash(base_func)
+        if base_hash is None:
+            base_hash = _compute_base_hash(base_func, _seen)
 
             if set_cute_hash:
                 base_func.__cute_hash__ = base_hash
+                base_func._cute_hash_memoized = base_hash
 
     # Mix in mutable metadata dunders
     mixer_values = tuple(getattr(func, attr, None) for attr in mixer_attrs)
@@ -212,7 +398,8 @@ def hash_callable(
     hasher = hashlib.sha256(base_hash.encode())
 
     for attr, val in zip(mixer_attrs, mixer_values):
-        hasher.update(f"{attr}={val!r}".encode())
+        key = hash_callable(val) if callable(val) else repr(val)
+        hasher.update(f"{attr}={key}".encode())
 
     return hasher.hexdigest()
 
