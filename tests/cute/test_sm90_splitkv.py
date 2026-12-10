@@ -159,7 +159,8 @@ def test_sm90_split_varlen_q_dense_k():
 
 @cute.jit
 def _batch_bias_score(score, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
-    # aux_tensors only: SM90 does not compile aux_scalars score_mods yet, split or not.
+    # aux_tensors only. (aux_scalars work as cutlass numerics; a plain Python float fails to
+    # compile on main, split or not.)
     batch_bias = aux_tensors[0]
     b_frag = cute.make_rmem_tensor(1, cutlass.Int32)
     b_frag.store(b_idx)
