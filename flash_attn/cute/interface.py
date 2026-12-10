@@ -3534,8 +3534,10 @@ class FlashAttnFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | BlockScales | None = None,
+        out: Optional[torch.Tensor] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
+        out_given = out is not None
         shared_kv = k is v
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
@@ -3567,7 +3569,10 @@ class FlashAttnFunc(torch.autograd.Function):
             gather_bwd_recompute_p=gather_bwd_recompute_p,
             config=config,
             scales=scales,
+            out=out,
         )
+        if out_given:
+            ctx.mark_dirty(out)
         ctx.save_for_backward(q, k, v, qv, out, lse, p, row_max, o_lo, gather_kv_indices, learnable_sink, *(aux_tensors or ()))
         ctx.gather_bwd_recompute_p = gather_bwd_recompute_p
         ctx.shared_kv = shared_kv
@@ -3616,9 +3621,9 @@ class FlashAttnFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 16)
+                return dqv, dv, None, None, None, None, None, None, dsink, *((None,) * 17)
             else:
-                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 16)
+                return dq, dk, dv, dqv, None, None, None, None, dsink, *((None,) * 17)
         else:
             bwd_result = _flash_attn_bwd(
                 q,
@@ -3647,7 +3652,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 16)
+            return dq, dk, dv, None, None, None, None, None, dsink, *((None,) * 17)
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -3689,8 +3694,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         gather_bwd_token_chunk: Optional[int] = None,
         config: FwdConfig | MlaFwdConfig | None = None,
         scales: TensorwiseScales | None = None,
+        out: Optional[torch.Tensor] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
+        out_given = out is not None
         shared_kv = k is v
         if shared_kv and v.shape[-1] == 512:
             _check_shared_kv_scales(scales)
@@ -3733,7 +3740,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             gather_bwd_recompute_p=gather_bwd_recompute_p,
             config=config,
             scales=scales,
+            out=out,
         )
+        if out_given:
+            ctx.mark_dirty(out)
         ctx.save_for_backward(
             q,
             k,
@@ -3811,9 +3821,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 o_lo=o_lo,
             )
             if ctx.shared_kv:
-                return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 18)
+                return dqv, dv, None, None, *((None,) * 12), dsink, *((None,) * 19)
             else:
-                return dq, dk, dv, dqv, *((None,) * 12), dsink, *((None,) * 18)
+                return dq, dk, dv, dqv, *((None,) * 12), dsink, *((None,) * 19)
         else:
             bwd_result = _flash_attn_bwd(
                 q,
@@ -3847,7 +3857,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 dsink = None
             else:
                 dq, dk, dv, dsink = bwd_result
-            return dq, dk, dv, None, *((None,) * 12), dsink, *((None,) * 18)
+            return dq, dk, dv, None, *((None,) * 12), dsink, *((None,) * 19)
 
 
 def _validate_gather_bwd_kwargs(
@@ -3887,6 +3897,37 @@ def _validate_gather_bwd_kwargs(
     return gather_bwd_token_chunk
 
 
+def _validate_public_out(out, q, qv, v, scales, grad_inputs):
+    """Check a caller's out= buffer at the public entry point, with exceptions that name the
+    mismatch (the internal checks are asserts). Alignment is still checked internally."""
+    if out is None:
+        return
+    if not isinstance(out, torch.Tensor):
+        raise TypeError(f"out must be a torch.Tensor or None, got {type(out).__name__}")
+    if torch.is_grad_enabled() and (
+        out.requires_grad or any(t is not None and t.requires_grad for t in grad_inputs)
+    ):
+        raise RuntimeError(
+            "out= does not support automatic differentiation: call without out=, "
+            "or under torch.no_grad() / torch.inference_mode()"
+        )
+    q = q if q is not None else qv  # absorbed MLA may pass only qv
+    expected_shape = (*q.shape[:-1], v.shape[-1])
+    if tuple(out.shape) != expected_shape:
+        raise ValueError(f"out has shape {tuple(out.shape)}, expected {expected_shape}")
+    is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+    expected_dtype = torch.bfloat16 if is_fp8 or isinstance(scales, BlockScales) else q.dtype
+    if out.dtype != expected_dtype:
+        raise ValueError(f"out has dtype {out.dtype}, expected {expected_dtype}")
+    if out.device != q.device:
+        raise ValueError(f"out is on {out.device}, expected {q.device} (the device of q)")
+    if out.stride(-1) != 1 or 0 in out.stride():
+        raise ValueError(
+            f"out must have a contiguous last dimension and no broadcast dimensions, "
+            f"got strides {out.stride()}"
+        )
+
+
 def flash_attn_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3913,6 +3954,7 @@ def flash_attn_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | BlockScales | None = None,
+    out: Optional[torch.Tensor] = None,
 ):
     """Compute attention.
 
@@ -3931,10 +3973,19 @@ def flash_attn_func(
         Native MXFP8 PV does not support local or modified attention.
         BlockScales return BF16 output and optional FP32 LSE, and support only dense, unsplit
         attention.
+
+    out: optional preallocated output, (batch, seqlen_q, nheads, hdim_v), with the output dtype
+        (q's dtype; bf16 for FP8 or MXFP8 inputs) on q's device, last dimension contiguous and
+        16-byte aligned (32-byte for hdim_v 512); other strides may be padded. The result is
+        written into it and it is returned as the first output, so a CUDA graph can capture
+        the call with a fixed output address. It must not overlap any input. out= is
+        inference-only: it raises when autograd would record the call (an input requires grad
+        and grad mode is on), as torch's out= functions do.
     """
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
+    _validate_public_out(out, q, qv, v, scales, (q, k, v, qv, learnable_sink))
     if (
         gather_bwd_token_chunk is not None
         and q.dim() == 4
@@ -3975,6 +4026,7 @@ def flash_attn_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        out,
     )
 
 
@@ -4014,6 +4066,7 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk: Optional[int] = None,
     config: FwdConfig | MlaFwdConfig | None = None,
     scales: TensorwiseScales | None = None,
+    out: Optional[torch.Tensor] = None,
 ):
     """
     Tensor arguments:
@@ -4100,6 +4153,13 @@ def flash_attn_varlen_func(
     scales: dequantization scales of low-precision Q/K/V; TensorwiseScales for FP8, which is
         forward-only. None for unscaled inputs (FP8 then uses descale 1). MXFP8 BlockScales
         support only dense attention, through flash_attn_func.
+    out: optional preallocated output, shaped like the returned out ((total_q, nheads, hdim_v)
+        or (batch, seqlen_q, nheads, hdim_v)), with the output dtype (q's dtype; bf16 for FP8)
+        on q's device, last dimension contiguous and 16-byte aligned (32-byte for hdim_v 512);
+        other strides may be padded. The result is written into it and it is returned as the
+        first output, so a CUDA graph can capture the call with a fixed output address. It must
+        not overlap any input. out= is inference-only: it raises when autograd would record
+        the call (an input requires grad and grad mode is on), as torch's out= functions do.
     """
     if isinstance(scales, BlockScales):
         raise NotImplementedError(
@@ -4108,6 +4168,7 @@ def flash_attn_varlen_func(
     gather_bwd_token_chunk = _validate_gather_bwd_kwargs(
         gather_kv_indices, gather_bwd_recompute_p, gather_bwd_token_chunk
     )
+    _validate_public_out(out, q, qv, v, scales, (q, k, v, qv, learnable_sink))
     return FlashAttnVarlenFunc.apply(
         q,
         k,
@@ -4144,6 +4205,7 @@ def flash_attn_varlen_func(
         gather_bwd_token_chunk,
         config,
         scales,
+        out,
     )
 
 
