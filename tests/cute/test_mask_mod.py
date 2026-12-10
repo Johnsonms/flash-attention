@@ -14,6 +14,7 @@
 
 import math
 import os
+from types import SimpleNamespace
 from functools import partial
 from unittest import mock
 
@@ -38,6 +39,7 @@ from flash_attn.cute.block_sparsity import (
     compute_dq_write_order_from_block_mask,
 )
 from flash_attn.cute.cache_utils import get_jit_cache
+from flash_attn.cute.config import SM90_SMEM_BYTES, sm90_fwd_smem_bytes
 from flash_attn.cute.config import (
     BwdHeuristicInputs,
     bwd_kv_subtile_factor,
@@ -772,6 +774,22 @@ def test_single_doc_bwd_minimal():
     assert dv_err < 0.05, f"dV error too large: {dv_err:.2e}"
 
 
+def _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n, use_block_sparsity):
+    """SM90: skip requested tiles whose Q + two K/V stages exceed shared memory (the forward
+    rejects them; all of this file's other tiles do at hdim 256). (128, 64) runs on SM90 at
+    hdim 256 only, without block sparsity: test_sm90_block_sparse_fwd_tile_fits_block_size
+    covers hdim 256 block sparsity, whose backward needs 64-wide KV blocks."""
+    if (tile_m, tile_n) == (128, 64) and not (
+        COMPUTE_CAPABILITY == 9 and headdim == 256 and not use_block_sparsity
+    ):
+        pytest.skip("(128, 64) runs only on SM90 at hdim 256 without block sparsity")
+    if COMPUTE_CAPABILITY == 9:
+        config = SimpleNamespace(tile_m=tile_m, tile_n=tile_n, mma_pv_is_rs=True)
+        inputs = SimpleNamespace(head_dim=headdim, head_dim_v=headdim)
+        if sm90_fwd_smem_bytes(config, inputs) > SM90_SMEM_BYTES:
+            pytest.skip(f"tile {(tile_m, tile_n)} at hdim {headdim} exceeds SM90 shared memory")
+
+
 @pytest.mark.parametrize("seqlen_q,seqlen_k", SEQLEN_PAIRS_COMPREHENSIVE)
 @pytest.mark.parametrize("nheads", [16])
 @pytest.mark.parametrize("kv_mode", ["mha", "gqa", "mqa"])
@@ -782,7 +800,7 @@ def test_single_doc_bwd_minimal():
     "mask_name",
     ["block_diagonal", "mini_causal"],
 )
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112)])
+@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (128, 64)])
 def test_static_masks(
     seqlen_q, seqlen_k, nheads, kv_mode, headdim, dtype, use_block_sparsity, mask_name, tile_m, tile_n
 ):
@@ -794,6 +812,7 @@ def test_static_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+    _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n, use_block_sparsity)
 
     _run_mask_test(
         seqlen_q=seqlen_q,
@@ -830,7 +849,7 @@ def test_static_masks(
         ("document", None),
     ],
 )
-@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128)])
+@pytest.mark.parametrize("tile_m,tile_n", [(128, 128), (128, 112), (64, 128), (128, 64)])
 @pytest.mark.parametrize("use_autograd", [True, False])
 def test_parameterized_masks(
     seqlen_q, seqlen_k, nheads, kv_mode, headdim, dtype, use_block_sparsity, mask_name, window_size, tile_m, tile_n, use_autograd,
@@ -846,6 +865,7 @@ def test_parameterized_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+    _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n, use_block_sparsity)
 
     _run_mask_test(
         seqlen_q=seqlen_q,
@@ -2116,7 +2136,7 @@ def test_sm90_block_sparse_fwd_tile_fits_block_size(headdim, block_size, check_b
         (64, (128, 64)),  # sparse KV block smaller than the default tile_n=128
         (64, (128, 96)),
         (96, (128, 112)),
-        (128, (128, 80)),
+        (128, (128, 64)),
         (128, (64, 48)),
         (192, (128, 64)),  # default tile_n=96
         (192, (64, 32)),
