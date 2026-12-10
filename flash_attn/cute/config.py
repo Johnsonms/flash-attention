@@ -1753,6 +1753,8 @@ def needs_split_metadata(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
     return (
         config.num_splits > 1
         and inputs.is_varlen_q
+        # SM90 SplitKV uses a static split count (no per-sequence split metadata).
+        and inputs.device_capacity != 9
         and not inputs.has_caller_scheduler_metadata
         and not inputs.disable_scheduler_metadata
     )
@@ -1903,8 +1905,28 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif device_capacity == 9 and inputs.mxfp8_path is None:
+        # SM90 SplitKV with the occupancy rule. On H100 SXM it was not slower than unsplit
+        # (GPU time, kernel + combine) over 1419 shapes: page size 1/64/128 and dense KV,
+        # causal, non-causal and a 1023 window, bf16 and fp16, seqlen_q 1 to 2048, hd64-256,
+        # batch 1-64, context 512-32K, except 2-way splits of short KV ranges (excluded below).
+        # Without CUDA graphs a split also adds the combine launch to the host time.
+        num_splits = (
+            1
+            if inputs.use_block_sparsity
+            or inputs.seqlen_k_per_split is not None
+            or inputs.has_caller_scheduler_metadata
+            else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
+        )
+        # A 2-way split of a short KV range (under 16 N blocks, e.g. 1K context) measured up
+        # to 14% slower on H100 SXM (132 SMs): the extra combine costs more than the shorter
+        # loop saves. 16 is a chosen cut-off between the slower rows (8 and 13 N blocks) and
+        # the next measured point (66 N blocks); other GPUs were not measured. 3-way splits of
+        # a 1K context, which the rule keeps, measured 1.11-1.36x faster.
+        if num_splits == 2 and num_n_blocks < 16:
+            num_splits = 1
     elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
+        # Only SM90 and SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
@@ -2253,6 +2275,20 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
+        if capacity == 9:
+            # SM90 implements SplitKV (fp32 partials + the shared combine kernel).
+            neutral = {k: v for k, v in neutral.items() if k != "num_splits"}
+            if config.num_splits > 1:
+                if inputs.use_block_sparsity:
+                    raise ValueError("SM90 SplitKV does not support block sparsity")
+                if inputs.seqlen_k_per_split is not None:
+                    raise ValueError("SM90 SplitKV does not support seqlen_k_per_split")
+                # The SM90 kernel splits every row num_splits ways; per-sequence split counts in
+                # caller-built metadata would make the combine drop partials.
+                if inputs.has_caller_scheduler_metadata:
+                    raise ValueError(
+                        "SM90 SplitKV does not support caller-built scheduler_metadata"
+                    )
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
             raise ValueError(
