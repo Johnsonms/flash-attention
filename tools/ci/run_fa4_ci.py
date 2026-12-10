@@ -30,6 +30,8 @@ DEFAULT_TEST_TARGETS = (
     "tests/cute/test_cuda_graph.py",
     "tests/cute/test_flash_attn_varlen.py::test_varlen_backward_ignores_nan_padded_q_or_do",
     "tests/cute/test_flash_attn_varlen.py::test_backward_seqused_q_ignores_nan_padding",
+    "tests/cute/test_swapab_config.py",
+    "tests/cute/test_flash_attn_decode_sm100.py::test_learnable_sink_split_fully_masked",
 )
 
 
