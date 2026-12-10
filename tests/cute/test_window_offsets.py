@@ -71,9 +71,13 @@ def test_window_extreme_offsets_are_clamped(window):
     _check(out[0], lse[0], out_ref, lse_ref)
 
 
-@pytest.mark.parametrize("window", [(None, -40), (-40, None), (None, -(10**9)), (-3, 10), (10, -3)], ids=str)
+@pytest.mark.parametrize("window", [(None, -40), (-40, None), (None, -80), (-80, None),
+                                    (None, -(10**9)), (-3, 10), (10, -3)], ids=str)
 def test_window_offsets_varlen_short_sequences(window):
-    """Per-sequence lengths below the max bounds: the clamp to the max bounds keeps each sequence's mask."""
+    """Varlen sequences shorter than the bounds the clamp uses (the forward clamps to the total
+    capacity, 107 tokens here, not to max(lens) = 64). -40 is an offset inside some sequences;
+    -80 lies between -max(lens) and -107, so it is not clamped but empties every sequence; -(10**9)
+    is clamped. Each sequence must match its own reference."""
     torch.manual_seed(0)
     lens = [5, 64, 37, 1]
     h, d = 2, 64

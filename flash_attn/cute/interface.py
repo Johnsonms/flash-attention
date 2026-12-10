@@ -280,7 +280,7 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
     if mask_mod is not None:
         return False, False, window_size_left, window_size_right
     # -1 is the FA2 "unbounded" sentinel, per side. Other negative bounds are offsets: e.g.
-    # (7, -8) selects keys [i - 7, i - 8], an intentionally empty window, and
+    # for sq = sk, (7, -8) selects keys [i - 7, i - 8], an intentionally empty window, and
     # (3, -2) selects [i - 3, i - 2]. They must reach the kernel unchanged.
     if window_size_left == -1:
         window_size_left = None
@@ -3926,9 +3926,9 @@ def flash_attn_func(
     window_size: (left, right) key offsets around each query's diagonal, aligned bottom-right:
         query row i of a sequence attends to keys [i + sk - sq - left, i + sk - sq + right].
         None or -1 on a side means unbounded on that side, so (-1, 0) is causal and (-1, -1) is
-        no window. Any other negative value is an offset: (3, -2) selects [i - 3, i - 2], and a
-        window may be empty (that row's O is 0 and its LSE is the learnable sink, or -inf without
-        one). An offset of exactly -1 cannot be expressed.
+        no window. Any other negative value is an offset: for sq = sk, (3, -2) selects
+        [i - 3, i - 2]. A window may be empty (that row's O is 0 and its LSE is the learnable
+        sink, or -inf without one). An offset of exactly -1 cannot be expressed.
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
@@ -4035,9 +4035,9 @@ def flash_attn_varlen_func(
             bottom-right per sequence: query row i attends to keys
             [i + sk - sq - left, i + sk - sq + right]. None or -1 on a side means unbounded on
             that side, so (-1, 0) is causal and (-1, -1) is no window. Any other negative value
-            is an offset: (3, -2) selects [i - 3, i - 2], and a window may be empty (that row's O
-            is 0 and its LSE is the learnable sink, or -inf without one). An offset of exactly -1
-            cannot be expressed.
+            is an offset: for sq = sk, (3, -2) selects [i - 3, i - 2]. A window may be empty
+            (that row's O is 0 and its LSE is the learnable sink, or -inf without one). An offset
+            of exactly -1 cannot be expressed.
         learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
         q:  (total_q, nheads,   hdim)   or (batch, seqlen_q, nheads,   hdim)
         k:  (total_k, nheads_k, hdim)   or (batch, seqlen_k, nheads_k, hdim)
