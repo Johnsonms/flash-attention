@@ -1535,7 +1535,6 @@ class SwapABPolicy:
         unsupported = {
             "cu_seqlens_k": inputs.has_cu_seqlens_k,
             "seqused_q": inputs.has_seqused_q,
-            "learnable_sink": inputs.has_learnable_sink,
             "block_sparse_tensors": inputs.use_block_sparsity,
             "aux_scalars": inputs.has_aux_scalars,
             "scheduler_metadata": inputs.has_caller_scheduler_metadata,
@@ -1579,11 +1578,18 @@ class SwapABPolicy:
 
     def slower_than_standard(self, inputs: FwdHeuristicInputs) -> bool:
         """Measured SwapAB losses that automatic selection avoids; see short_kv_max_tokens."""
-        return (
+        short_kv = (
             max(inputs.head_dim, inputs.head_dim_v) <= 128
             and self.seqlen_k_capacity(inputs) <= self.short_kv_max_tokens
             and inputs.batch_size * inputs.num_heads_kv >= self.short_kv_min_heads
         )
+        # SM103 (B300) decode with learnable_sink keeps the standard kernel for now: SwapAB was
+        # 2-17 % slower at ctx 1024 with batch >= 32 and 7-22 % slower for windows 511 / 1023 at
+        # batch 64-128 (bf16, hd64, 64/8 heads, 128-token pages), though 3-14 % faster at
+        # ctx >= 4K. Admitting the winning cells needs an SM103 batch bound. A SwapAB request
+        # still overrides.
+        sm103_sink = inputs.device_arch == 103 and inputs.has_learnable_sink
+        return short_kv or sm103_sink
 
     def per_sequence_splits(self, inputs: FwdHeuristicInputs) -> bool:
         """Whether SwapAB takes per-sequence split counts from the prepare-scheduler kernel.
