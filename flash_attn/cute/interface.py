@@ -198,6 +198,21 @@ def _get_fwd_inputs(
     )
 
 
+# Memo of the FwdHeuristicInputs that _get_fwd_config builds for automatic selection (config=None,
+# no MLA, no caller scheduler metadata, no block sparsity). Building the 48-field inputs from the
+# call's keyword arguments is most of the selection's host cost; the inputs are a pure function of
+# the key below: the host values, which varlen / seqused tensors are present (not their contents),
+# and the env knobs _get_fwd_inputs reads, as their current values. Only the inputs are memoized:
+# select_fwd_config is still called on every call (it is itself lru_cached on the inputs), so a
+# replaced selector, a policy change or select_fwd_config.cache_clear() behaves as without the memo.
+# The memo holds at most 4096 entries and is cleared when full. FLASH_ATTENTION_FWD_INPUTS_MEMO is
+# read once at import: 0 disables the memo, check rebuilds the inputs on every hit and asserts they
+# match (a debugging aid).
+_FWD_INPUTS_MEMO: dict = {}
+_FWD_INPUTS_MEMO_MAX = 4096
+_FWD_INPUTS_MEMO_MODE = os.environ.get("FLASH_ATTENTION_FWD_INPUTS_MEMO", "1")
+
+
 def _get_fwd_config(
     *, config: FwdConfig | MlaFwdConfig | None, pack_gqa: bool | None, arch: int,
     dtype: torch.dtype, num_splits: int, seqlen_q: int | None,
@@ -216,6 +231,26 @@ def _get_fwd_config(
     the tile/MMA requests; _get_fwd_inputs adds the env knobs. mla holds the qv-only facts and
     selects the MLA policy.
     """
+    memo_key = memo_hit = None
+    if (
+        config is None and mla is None and scheduler_metadata is None
+        and block_sparse_tensors is None and _FWD_INPUTS_MEMO_MODE != "0"
+    ):
+        try:
+            memo_key = (
+                arch, dtype, num_splits, pack_gqa, seqlen_q,
+                cu_seqlens_q is not None, cu_seqlens_k is not None,
+                seqused_q is not None, seqused_k is not None,
+                utils._get_disable_2cta_default(is_fwd=True),
+                utils._get_disable_s_ping_pong_default(),
+                os.environ.get("FLASH_ATTENTION_SM100_BACKEND"),
+                tuple(fields.items()),
+            )
+            memo_hit = _FWD_INPUTS_MEMO.get(memo_key)
+        except TypeError:  # an unhashable field value: no memo for this call
+            memo_key = memo_hit = None
+        if memo_hit is not None and _FWD_INPUTS_MEMO_MODE != "check":
+            return select_fwd_config(memo_hit), memo_hit
     sparse_head_dim = 0 if block_sparse_tensors is not None and block_sparse_tensors.cu_total_m_blocks is not None else 1
     inputs = _get_fwd_inputs(
         **fields, device_arch=arch, dtype=dtype, num_splits=num_splits, pack_gqa=pack_gqa,
@@ -248,6 +283,12 @@ def _get_fwd_config(
         select, validate, config_type = select_mla_fwd_config, validate_mla_fwd_config, MlaFwdConfig
     else:
         select, validate, config_type = select_fwd_config, validate_fwd_config, FwdConfig
+    if memo_hit is not None:  # check mode: the memoized inputs must equal the rebuilt ones
+        assert memo_hit == inputs, f"fwd inputs memo mismatch: {memo_hit} != {inputs}"
+    elif memo_key is not None:
+        if len(_FWD_INPUTS_MEMO) >= _FWD_INPUTS_MEMO_MAX:
+            _FWD_INPUTS_MEMO.clear()
+        _FWD_INPUTS_MEMO[memo_key] = inputs
     if config is None:
         return select(inputs), inputs
     if not isinstance(config, config_type):
@@ -270,6 +311,16 @@ def fwd_codegen_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdCo
     """
     codegen = replace(config, num_splits=min(config.num_splits, 2))
     return replace(codegen, tile_m=0, q_stage=0) if isinstance(config, MlaFwdConfig) else codegen
+
+
+@lru_cache(maxsize=1024)
+def _fwd_compile_key_config(config: FwdConfig | MlaFwdConfig) -> FwdConfig | MlaFwdConfig:
+    """The config part of the forward compile key: fwd_codegen_config, and for FwdConfig with
+    use_dynamic_varlen cleared (it only decides who allocates the semaphore, which the key holds
+    separately). A pure function of the frozen config, cached so the steady state does no
+    dataclasses.replace per call."""
+    codegen = fwd_codegen_config(config)
+    return replace(codegen, use_dynamic_varlen=False) if isinstance(config, FwdConfig) else codegen
 
 
 def _resolve_causal_local_window(causal, window_size_left, window_size_right, mask_mod=None):
@@ -1282,9 +1333,7 @@ def _flash_attn_fwd(
         # below: a routed call and one passing its own semaphore share a kernel when their
         # configs otherwise match (the route keeps the unrouted exp2 emulation, so SM100 hd256
         # can differ).
-        replace(fwd_codegen_config(config), use_dynamic_varlen=False)
-        if isinstance(config, FwdConfig)
-        else fwd_codegen_config(config),
+        _fwd_compile_key_config(config),
         dtype,
         head_dim,
         head_dim_v,
@@ -1681,7 +1730,7 @@ def _flash_attn_fwd(
 
     if not fake_mode:
         q_call, k_call, v_call, qv_call = [
-            t.detach() if t is not None else None
+            t.detach() if t is not None and t.requires_grad else t
             for t in (q, k, v, qv)
         ]
         if qk_blockscaled:
@@ -1699,7 +1748,7 @@ def _flash_attn_fwd(
                 qv_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial_kernel if is_split_kv else lse,
                 softmax_scale,
                 p,
@@ -1721,7 +1770,7 @@ def _flash_attn_fwd(
                 q_call,
                 k_call,
                 v_call,
-                out.detach() if not is_split_kv else out_partial,
+                (out.detach() if out.requires_grad else out) if not is_split_kv else out_partial,
                 lse_partial if is_split_kv else lse,
                 softmax_scale,
                 cu_seqlens_q,
