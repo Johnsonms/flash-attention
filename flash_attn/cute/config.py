@@ -2228,6 +2228,14 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 raise ValueError("SM8x/SM12x paged KV requires head dimensions divisible by 8")
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
+        if capacity == 9 and (smem_bytes := sm90_fwd_smem_bytes(config, inputs)) > SM90_SMEM_BYTES:
+            # Otherwise the launch fails with cudaErrorInvalidValue (CUDA_LAUNCH_INVALID_CONFIG).
+            raise ValueError(
+                f"SM90 forward tile {(config.tile_m, config.tile_n)} at head dims "
+                f"{(inputs.head_dim, inputs.head_dim_v)} needs {smem_bytes} bytes of shared "
+                f"memory (Q, two K/V stages{'' if config.mma_pv_is_rs else ', P'}); SM90 "
+                f"provides {SM90_SMEM_BYTES}"
+            )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
@@ -3595,6 +3603,31 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 
 # Per-CTA dynamic shared memory on SM90.
 SM90_SMEM_BYTES = 227 * 1024
+
+
+def sm90_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
+
+    The interface builds the SM90 forward with num_stages=2 and Q_in_regs=False; head dims are
+    padded to a multiple of 16.
+    """
+    element_bytes = 2  # FP16 / BF16
+    num_stages = 2
+    tile_hdim, tile_hdimv = round_up(inputs.head_dim, 16), round_up(inputs.head_dim_v, 16)
+    tile_m, tile_n = config.tile_m, config.tile_n
+    buffers = (  # (bytes, alignment)
+        (8 * 2, 8),  # Q mbarriers
+        (8 * 2 * num_stages, 8),  # K mbarriers
+        (8 * 2 * num_stages, 8),  # V mbarriers
+        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
+        (tile_m * tile_hdim * element_bytes, 1024),  # sQ (sO reuses it)
+        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
+        (0 if config.mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    )
+    total = 0
+    for size, align in buffers:
+        total = round_up(total, align) + size
+    return total
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:
