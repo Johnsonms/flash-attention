@@ -3919,6 +3919,10 @@ def flash_attn_func(
 
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
+    num_splits: KV splits. 1 (default) is unsplit. Below 1 picks the count automatically
+        (SM90 and SM100): it depends on the batch and the SM count, so output bits can change
+        with batch composition; pass 1 for batch-invariant output.
+
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
         (FP8 then uses descale 1).
         - TensorwiseScales: FP8 Q/K/V.
@@ -4032,6 +4036,10 @@ def flash_attn_varlen_func(
             with tile_m equal to the declared Q block size.
         page_table: (batch, max_num_pages_per_seq)
     
+    num_splits: KV splits. 1 (default) is unsplit. Below 1 picks the count automatically
+        (SM90 and SM100): it depends on the batch and the SM count, so output bits can change
+        with batch composition; pass 1 for batch-invariant output.
+
     Return:
        out: (total_q, nheads, hdim) or (batch, seqlen_q, nheads, hdim)
        lse: (nheads, total_q)       or (batch, nheads, seqlen_q) if not has_qv (standard)
