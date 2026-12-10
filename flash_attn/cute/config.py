@@ -1886,7 +1886,9 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         # the decode shapes swept (hd128/hd256, b1/b8, 8K context, 1.2-9x over unsplit).
         num_splits = (
             1
-            if inputs.use_block_sparsity or inputs.seqlen_k_per_split is not None
+            if inputs.use_block_sparsity
+            or inputs.seqlen_k_per_split is not None
+            or inputs.has_caller_scheduler_metadata
             else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
         )
     elif not is_sm100_family or inputs.mxfp8_path is not None:
@@ -2247,6 +2249,12 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                     raise ValueError("SM90 SplitKV does not support block sparsity")
                 if inputs.seqlen_k_per_split is not None:
                     raise ValueError("SM90 SplitKV does not support seqlen_k_per_split")
+                # The SM90 kernel splits every row num_splits ways; per-sequence split counts in
+                # caller-built metadata would make the combine drop partials.
+                if inputs.has_caller_scheduler_metadata:
+                    raise ValueError(
+                        "SM90 SplitKV does not support caller-built scheduler_metadata"
+                    )
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
             raise ValueError(
