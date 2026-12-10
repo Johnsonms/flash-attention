@@ -1487,11 +1487,10 @@ class SwapABPolicy:
     # 64/8 heads): the window touches one or two blocks, so SwapAB's per-CTA fixed cost dominates.
     # B200 CUDA-graph decode sweep (bf16, 64/8 heads, 128-token pages, varlen Q, ctx 8192,
     # batch 1-128, with and without learnable_sink): SwapAB was 1.10-2.27x slower at windows 127
-    # and 255 (equal at batch 32, window 255) and 0.53-1.02x at windows 511 and 1023. Without a
-    # sink the rule does not apply (selection is main's): for windows 128 / 255 the standard
-    # kernel was 24-28 % slower at batch 32 / 128 with fixed-shape Q and 7-8 % slower at batch 32
-    # with varlen Q, though faster at batch 1 / 8 and at batch 128 with varlen Q; a no-sink rule
-    # needs a sweep over batch, KV heads and Q layout. hd128 (32/8 heads) crosses over per batch; not covered.
+    # and 255 (equal at batch 32, window 255) and 0.53-1.02x at windows 511 and 1023. Fixed-shape
+    # Q with a sink was not timed. Without a sink the rule does not apply and selection is main's;
+    # a no-sink rule (and fixed-shape Q with a sink) needs a sweep over batch, KV heads and Q
+    # layout. hd128 (32/8 heads) crosses over per batch; not covered.
     short_window_head_dim: int = 64
 
     def supports_head_dims(self, head_dim: int, head_dim_v: int) -> bool:
