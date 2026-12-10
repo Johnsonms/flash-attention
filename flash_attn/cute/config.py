@@ -1894,7 +1894,10 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
         )
         # A 2-way split of a short KV range (under 16 N blocks, e.g. 1K context) measured up
-        # to 14% slower: the extra combine costs more than the shorter loop saves.
+        # to 14% slower: the extra combine costs more than the shorter loop saves. 16 is a
+        # chosen cut-off between the slower rows (8 and 13 N blocks) and the next measured
+        # point (66 N blocks). 3-way splits of a 1K context, which the rule keeps, measured
+        # 1.11-1.36x faster.
         if num_splits == 2 and num_n_blocks < 16:
             num_splits = 1
     elif not is_sm100_family or inputs.mxfp8_path is not None:

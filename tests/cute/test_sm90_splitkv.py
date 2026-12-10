@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from flash_attn.cute import utils
-from flash_attn.cute.config import select_fwd_config
+from flash_attn.cute.config import num_splits_heuristic, select_fwd_config
 from flash_attn.cute.interface import _flash_attn_fwd, get_scheduler_metadata
 
 IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
@@ -22,6 +22,7 @@ def selected_config():
     selected = {}
 
     def capture(inputs):
+        selected["inputs"] = inputs
         selected["config"] = select_fwd_config(inputs)
         return selected["config"]
 
@@ -97,8 +98,9 @@ def test_sm90_split_rejects_caller_metadata(num_splits):
 @pytest.mark.parametrize(
     "d,dv,h,hk,sq,sk,causal,num_splits,expected",
     [
-        (128, 128, 32, 8, 1, 8448, True, 0, 16),  # auto, decode
-        (256, 256, 16, 4, 1, 8448, True, 0, 33),
+        # auto, decode: the expected count follows the device SM count (16 and 33 on 132 SMs)
+        (128, 128, 32, 8, 1, 8448, True, 0, None),
+        (256, 256, 16, 4, 1, 8448, True, 0, None),
         (128, 128, 32, 8, 1, 8448, True, 3, 3),
         (64, 64, 8, 8, 77, 3000, False, 5, 5),
         # d != dv
@@ -111,6 +113,12 @@ def test_sm90_split_count_and_reference(dtype, d, dv, h, hk, sq, sk, causal, num
     q, k, v = rand(1, sq, h, d, dtype=dtype), rand(1, sk, hk, d, dtype=dtype), rand(1, sk, hk, dv, dtype=dtype)
     with selected_config() as sel:
         out, lse = _flash_attn_fwd(q, k, v, causal=causal, num_splits=num_splits, return_lse=True)[:2]
+    if expected is None:
+        # One decode token with pack_gqa puts each KV head's query heads in one M block.
+        assert sq == 1 and sel["config"].pack_gqa
+        n_blocks = math.ceil(sk / sel["config"].tile_n)
+        expected = num_splits_heuristic(hk, sel["inputs"].num_sms, n_blocks, 128)
+        assert expected > 1
     assert sel["config"].num_splits == expected
     check(out, lse, *reference(q, k, v, causal=causal), dtype)
 
