@@ -20,6 +20,8 @@ env:
   # test_utils / test_cache_utils select every test of those two files (compile-key and
   # compile-cache unit tests, CPU only, a few seconds). test_mask_mod_kv_bounds selects every
   # test of that file (skipped in the FakeTensorMode pass, compiled in the GPU pass).
+  # test_swapab_config (CPU) pins SwapAB decode selection; one split-KV SwapAB decode case with a
+  # learnable_sink and a fully masked split 0 covers the sink fold-in.
   FA4_TEST_FILTER: >-
     1024-1024-128-True-0-0.0-False-False-False-mha-dtype0
     or 1024-1024-128-False-0-0.0-False-False-False-mha-dtype0
@@ -51,6 +53,8 @@ env:
     or test_utils
     or test_cache_utils
     or test_mask_mod_kv_bounds
+    or test_swapab_config
+    or test_learnable_sink_split_fully_masked and split0_fully_masked-3
 
 jobs:
   lint:
