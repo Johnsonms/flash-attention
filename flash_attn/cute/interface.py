@@ -1294,6 +1294,23 @@ def _flash_attn_fwd(
         n_heads_sched = num_head_kv if q_mult > 1 else num_head
         n_ctas = max(m_blocks_bound * n_heads_sched * num_splits, 2 * num_sms) + 8
         tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=q.device)
+    elif qv is not None and paged_kv_tma:
+        # MLA with TMA pages: the load warp bounds the V loads of a sequence's last, partially
+        # used page by a per-CTA copy of the V descriptor. The MLA forward kernels tile Q rows
+        # by 64 per CTA (2CTA: 128 per cluster of 2 CTAs). With pack_gqa a token's rows are its
+        # Q heads, which the kernels may pad in-kernel (MQA: to 64, or to the next power of two
+        # >= 64 on 2CTA), so max(64, next_pow2(heads per KV head)) rows per token bound them.
+        # A scheduled head of `rows` rows over `batch` sequences then takes at most
+        # rows // 64 + 4 * batch + 2 CTAs: each sequence adds at most one partial cluster tile,
+        # and the varlen scheduler pads it by up to one more (2 CTAs each), as in the non-MLA
+        # bound above. Persistent grids are at most a cluster-rounded SM count.
+        n_batch = cu_seqlens_q.shape[0] - 1 if cu_seqlens_q is not None else qv.shape[0]
+        n_q_tokens = qv.shape[0] if cu_seqlens_q is not None else qv.shape[0] * qv.shape[1]
+        rows_mult = max(64, 1 << (qhead_per_kvhead - 1).bit_length()) if config.pack_gqa else 1
+        heads_sched = num_head_kv if config.pack_gqa else num_head
+        m_blocks_bound = n_q_tokens * rows_mult // 64 + 4 * n_batch + 2
+        n_ctas = max(m_blocks_bound * heads_sched * num_splits, 2 * num_sms) + 8
+        tensormap_workspace = torch.empty((n_ctas, 16), dtype=torch.int64, device=qv.device)
 
     compile_key = (
         # use_dynamic_varlen only decides who allocates the semaphore, whose presence is keyed
@@ -1637,6 +1654,7 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink=learnable_sink_tensor,
                 mOlo=o_lo_tensor,
+                tensormap_workspace=tensormap_workspace_tensor,
                 stream=current_stream,
                 options=_compile_options(fa_fwd.ptxas_options),
             )
@@ -1731,6 +1749,7 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
                 o_lo,
+                tensormap_workspace,
             )
         else:
             call_args = [
@@ -4092,8 +4111,9 @@ def flash_attn_varlen_func(
     page_table: paged KV. When pages load by TMA (a page holds whole key tiles), a tile loads
         every row of its block, including rows past seqused_k in a sequence's last, partially
         used page. Their scores are masked, but P = 0 times a NaN V row is still NaN, so those
-        rows must be finite (their values do not matter). Pages a sequence does not use may hold
-        anything, including NaN, also for a sequence with seqused_k = 0.
+        rows must be finite (their values do not matter), except with qv (MLA): its TMA-page
+        routes zero-fill them and its cp.async routes do not load them. Pages a sequence does
+        not use may hold anything, including NaN, also for a sequence with seqused_k = 0.
 
     max_seqlen_q/k: optional scalar length bounds. With Blackwell cumulative
         lengths, tensor hints are not read on the host. A Python integer also
