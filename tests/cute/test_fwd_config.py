@@ -335,6 +335,10 @@ def test_explicit_dynamic_varlen_config_validation(changes, match):
         # SM90 uses the same occupancy rule; SM80 and SM120 do not split.
         ({**_DECODE, "device_arch": 90}, 128, 128),
         ({**_DECODE, "device_arch": 90, "use_block_sparsity": True}, 1, 128),
+        # SM90: a 2-way split of a short KV range (8 N blocks) stays unsplit; 4-way is kept.
+        ({**_DECODE, "device_arch": 90, "num_heads": 66, "num_heads_kv": 66, "max_seqlen_k": 1024}, 1, 128),
+        ({**_DECODE, "device_arch": 90, "num_heads": 33, "num_heads_kv": 33, "max_seqlen_k": 1024}, 4, 128),
+        ({**_DECODE, "device_arch": 90, "num_heads": 66, "num_heads_kv": 66, "max_seqlen_k": 8192}, 2, 128),
         ({**_DECODE, "device_arch": 80}, 1, 64),
         # Diff-head SplitKV reselects: tile_n=64 for long KV, no split for short KV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, 128, 64),
