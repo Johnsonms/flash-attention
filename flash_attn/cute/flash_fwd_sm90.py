@@ -48,7 +48,7 @@ from cutlass.cute import FastDivmodDivisorV2
 
 from flash_attn.cute.flash_fwd import FlashAttentionForwardBase
 from flash_attn.cute.utils import AuxData
-from flash_attn.cute.config import Sm90Registers
+from flash_attn.cute.config import Sm90Registers, round_up
 
 
 class FlashAttentionForwardSm90(FlashAttentionForwardBase):
@@ -127,15 +127,32 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
     def _get_shared_storage_cls(self):
         sQ_struct, sK_struct, sV_struct = [
-            cute.struct.Align[
-                cute.struct.MemRange[self.dtype, cute.cosize(layout)], self.buffer_align_bytes
-            ]
-            for layout in (self.sQ_layout, self.sK_layout, self.sV_layout)
+            cute.struct.Align[cute.struct.MemRange[self.dtype, cosize], self.buffer_align_bytes]
+            for cosize in (
+                cute.cosize(self.sQ_layout),
+                cute.cosize(self.sK_layout),
+                cute.cosize(self.sV_layout),
+            )
         ]
         cosize_sQV = max(cute.cosize(self.sQ_layout), cute.cosize(self.sV_layout))
         sQV_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sQV], 1024]
         cosize_sP = cute.cosize(self.sP_layout) if const_expr(self.sP_layout is not None) else 0
         sP_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sP], 1024]
+        # The epilogue writes O at sQ's address. With Q_in_regs=False (the interface's layout),
+        # O may run past sQ into sK and sP, which are no longer read by then: every MMA thread
+        # has waited for its last GEMM before the epilogue barrier, and each CTA processes a
+        # single tile, so no later load lands in sK. O must still end inside the allocation, so
+        # pad the end of the struct when O reaches past sP. (Q_in_regs=True, where Q and V share
+        # sQ, is not covered by this argument; the interface never selects it.)
+        element_bytes = self.dtype.width // 8
+        sQ_bytes = (
+            cosize_sQV if const_expr(self.Q_in_regs) else cute.cosize(self.sQ_layout)
+        ) * element_bytes
+        sK_bytes, sP_bytes = cute.cosize(self.sK_layout) * element_bytes, cosize_sP * element_bytes
+        bytes_from_sQ = round_up(round_up(sQ_bytes, 1024) + sK_bytes, 1024) + sP_bytes
+        sO_bytes = cute.cosize(self.sO_layout) * element_bytes
+        cosize_sO_tail = max(0, sO_bytes - bytes_from_sQ + element_bytes - 1) // element_bytes
+        sO_tail_struct = cute.struct.MemRange[self.dtype, cosize_sO_tail]
         # 1 stage * 2 for Q pipeline (full + empty), self.num_stages*2 for K, self.num_stages*2 for V,
         mbar_ptr_Q_struct = cute.struct.MemRange[cutlass.Int64, 1 * 2]
         mbar_ptr_K_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
@@ -150,6 +167,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             sQ: sQ_struct
             sK: sK_struct
             sP: sP_struct
+            sO_tail: sO_tail_struct
 
         @cute.struct
         class SharedStorageSharedQV:
@@ -159,6 +177,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             sQ: sQV_struct
             sK: sK_struct
             sP: sP_struct
+            sO_tail: sO_tail_struct
 
         return SharedStorageQKV if const_expr(not self.Q_in_regs) else SharedStorageSharedQV
 
