@@ -1597,6 +1597,8 @@ class FlashAttentionForwardSm100:
             num_splits=num_splits,
             pack_split_idx=num_splits_dynamic_ptr is not None,
             num_n_blocks_per_split=self.num_n_blocks_per_split,
+            kv_bounds=getattr(self.mask_mod, "__kv_bounds__", None),
+            aux_tensors=aux_data.tensors,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,

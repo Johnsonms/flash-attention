@@ -23,6 +23,9 @@ class BlockInfo:
     # If True, the scheduler packs num_splits into the top 16 bits of split_idx
     pack_split_idx: cutlass.Constexpr[bool] = False
     num_n_blocks_per_split: Optional[cutlass.Constexpr[Int32]] = None
+    # A mask_mod's optional __kv_bounds__ (see get_n_block_min_max) and its aux tensors.
+    kv_bounds: cutlass.Constexpr = None
+    aux_tensors: Optional[list] = None
 
     @cute.jit
     def get_n_block_min_max(
@@ -48,6 +51,22 @@ class BlockInfo:
             n_idx = m_idx_min + seqlen_info.seqlen_k - seqlen_info.seqlen_q
             n_idx_left = n_idx - self.window_size_left
             n_block_min = cutlass.max(n_idx_left // self.tile_n, 0)
+        if const_expr(self.kv_bounds is not None):
+            # kv_bounds(q_idx_min, q_idx_max, seqlen_info, aux_tensors) -> (kv_idx_min, kv_idx_max)
+            # gives, for the query rows [q_idx_min, q_idx_max), a key range [kv_idx_min,
+            # kv_idx_max) outside which the mask_mod masks every key: those blocks are skipped.
+            g = self.qhead_per_kvhead_packgqa
+            q_idx_min = (m_block * self.tile_m) // g
+            q_idx_max = cutlass.min(
+                cute.ceil_div((m_block + 1) * self.tile_m, g), seqlen_info.seqlen_q
+            )
+            kv_idx_min, kv_idx_max = self.kv_bounds(
+                q_idx_min, q_idx_max, seqlen_info, self.aux_tensors
+            )
+            n_block_min = cutlass.max(n_block_min, cutlass.max(kv_idx_min, 0) // self.tile_n)
+            n_block_max = cutlass.min(
+                n_block_max, cute.ceil_div(cutlass.max(kv_idx_max, 0), self.tile_n)
+            )
         if cutlass.const_expr(self.is_split_kv):
             if const_expr(self.pack_split_idx):
                 # Unpack num_splits from top 16 bits of split_idx (packed by scheduler)
