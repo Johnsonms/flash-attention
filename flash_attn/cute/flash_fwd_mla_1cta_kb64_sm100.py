@@ -78,6 +78,12 @@ from flash_attn.cute.tile_scheduler import (
 from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManagerH64
 from flash_attn.cute.named_barrier import NamedBarrierFwdSm100_MLA2CTA
 from flash_attn.cute.flash_fwd_mla_1cta_sm100 import FlashAttentionMLAForward1CtaSm100
+from flash_attn.cute.tensormap_utils import (
+    acquire_tensormap,
+    bound_rows,
+    cta_tensormap_slot,
+    paged_tail_rows,
+)
 
 
 @cute.jit
@@ -404,11 +410,17 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         window_size_right: Int32 | int | None = None,
         learnable_sink: Optional[cute.Tensor] = None,  # (h,)
         mOlo: Optional[cute.Tensor] = None,            # bf16 rounding residual of O (training)
+        tensormap_workspace: Optional[cute.Tensor] = None,  # (num_ctas, 16) Int64, TMA pages
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
         # fmt: on
         self.has_learnable_sink = learnable_sink is not None
+        # TMA pages: bound the V loads of a sequence's last, partially used page by its used
+        # rows (see load_tma), so rows past seqlen_k arrive zero-filled.
+        self.bound_paged_V = self.paged_kv_tma is True
+        if const_expr(self.bound_paged_V):
+            assert tensormap_workspace is not None, "TMA pages need a tensormap workspace"
         assert (mIndexTopk is not None) == self.is_topk_gather
         assert (mPageTable is not None) == (self.paged_kv_tma is not None)
         assert mOlo is None or not self.is_split_kv, "mOlo is not supported with split-KV"
@@ -714,6 +726,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
             mIndexTopk,
             mPageTable,
             learnable_sink,
+            tensormap_workspace if const_expr(self.bound_paged_V) else None,
             tiled_copy_O_r2g,
             tma_atom_Q,
             tma_atom_Qv,
@@ -770,6 +783,7 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         mIndexTopk: Optional[cute.Tensor],
         mPageTable: Optional[cute.Tensor],
         learnable_sink: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
         tiled_copy_O_r2g: cute.TiledCopy,
         tma_atom_Q: Optional[cute.CopyAtom],
         tma_atom_Qv: Optional[cute.CopyAtom],
@@ -1024,6 +1038,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                     tma_atom_Q, tma_atom_Qv, tma_atom_K, tma_atom_V, tiled_mma_64, sK, sVp,
                     pipeline_KV, pipeline_K, mbar_KV_part, block_info, SeqlenInfoCls,
                     tile_scheduler=tile_scheduler,
+                    mV_gmem=mV if const_expr(self.bound_paged_V) else None,
+                    tensormap_workspace=tensormap_workspace,
                 )
 
         if warp_idx == self.mma_warp_id:
@@ -1119,6 +1135,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         tile_scheduler: TileSchedulerProtocol,
+        mV_gmem: Optional[cute.Tensor] = None,
+        tensormap_workspace: Optional[cute.Tensor] = None,
     ):
         thr_mma = tiled_mma_64.get_slice(0)
         part_cols = self.hdimv // self.num_kv_parts
@@ -1127,6 +1145,20 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
         k_state = None
         if const_expr(self.has_qk):
             k_state = pipeline.make_pipeline_state(Producer, stages=self.num_stages_K)
+        # TMA pages: a box loads the whole 64-key block, also the rows past seqlen_k in the last,
+        # partially used page. Their scores are masked, but P = 0 times a NaN V row is NaN. The
+        # last page's V blocks load through this CTA's copy of the V descriptor with the page's
+        # rows extent cut at its used rows, so those rows arrive zero-filled (as the ragged V
+        # loads of FlashAttentionForwardSm100). Only V needs it: masking selects -inf over the
+        # NaN scores of the rope rows.
+        tensormap_manager = tensormap_V_gmem = v_desc_ptr = None
+        v_desc_rows = Int32(0)  # the rows extent the CTA's V descriptor copy holds (0: none)
+        if const_expr(self.bound_paged_V):
+            tensormap_manager, tensormap_V_gmem, v_desc_ptr = cta_tensormap_slot(
+                tensormap_workspace
+            )
+            tensormap_manager.init_tensormap_from_atom(tma_atom_V, tensormap_V_gmem, self.load_warp_id)
+            tensormap_manager.fence_tensormap_initialization()
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
@@ -1138,6 +1170,8 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                 block_info, seqlen, m_block, split_idx
             )
             if has_work:
+                tail_start = Int32(0)
+                tail_rows = Int32(0)
                 # ==== partition: Q (this token's 64 packed rows), latent parts, rope halves ====
                 mQv_cur = seqlen.offset_batch_Q(mQv, batch_idx, dim=3)[None, None, head_idx]
                 gQv = cute.local_tile(mQv_cur, (self.cta_tile_m, part_cols), (m_block, None))
@@ -1213,11 +1247,24 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                     k_state.advance()
                 kv_state.advance()
 
+                # Bound the last page's V loads (after the Q issue: its TMA overlaps the
+                # descriptor update), only when this split reaches the last page.
+                if const_expr(self.bound_paged_V):
+                    tail_start, tail_rows = paged_tail_rows(seqlen.seqlen_k, mV_gmem.shape[0])
+                    if (n_block_first + 1) * self.tile_n <= tail_start:
+                        tail_rows = mV_gmem.shape[0]
+                    if tail_rows < mV_gmem.shape[0] and tail_rows != v_desc_rows:
+                        v_desc_rows = tail_rows
+                        tensormap_manager.update_tensormap(
+                            (bound_rows(mV_gmem, tail_rows, mode=0),), (tma_atom_V,),
+                            (tensormap_V_gmem,), self.load_warp_id, (None,),
+                        )
+                        acquire_tensormap(tensormap_manager, tensormap_V_gmem)
+
                 # ==== KV blocks, descending ====
-                # Padding contract (interface docstring, "page_table"): a TMA box loads the whole
-                # 64-key block, including rows past seqlen_k in the last, partially used page.
-                # Their scores are masked, but P = 0 times a NaN V row is NaN, so those rows must
-                # be finite. Unused pages may hold anything: an empty sequence's dummy block reads
+                # Padding (interface docstring, "page_table"): the last, partially used page loads
+                # V through the bounded descriptor (above), so its rows past seqlen_k may hold
+                # anything. Unused pages may hold anything: an empty sequence's dummy block reads
                 # one, and the epilogue writes zeros for it (zero_O).
                 if const_expr(mPageTable is not None):
                     page_blocks = mV.shape[0] // self.tile_n  # 64-key blocks per page (run time)
@@ -1240,9 +1287,14 @@ class FlashAttentionMLAForward1CtaKb64Sm100(FlashAttentionMLAForward1CtaSm100):
                             src = tVgV[None, n_block, p]
                         else:
                             src = tVgV[None, sub, p, page]
-                        cute.copy(
-                            tma_atom_V, src, tVsV[None, stage * self.num_kv_parts + p], tma_bar_ptr=bar
-                        )
+                        dst = tVsV[None, stage * self.num_kv_parts + p]
+                        if const_expr(self.bound_paged_V):
+                            if n_block * self.tile_n >= tail_start and tail_rows < mV_gmem.shape[0]:
+                                cute.copy(tma_atom_V, src, dst, tma_bar_ptr=bar, tma_desc_ptr=v_desc_ptr)
+                            else:
+                                cute.copy(tma_atom_V, src, dst, tma_bar_ptr=bar)
+                        else:
+                            cute.copy(tma_atom_V, src, dst, tma_bar_ptr=bar)
                     # the rope rows last: the single rope tile is free only once the previous
                     # block's rope GEMM (the last instruction of its S) completed
                     if const_expr(self.has_qk):

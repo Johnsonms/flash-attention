@@ -1124,9 +1124,9 @@ def test_flash_attn_mla_explicit_config(api, kernel, monkeypatch):
 @pytest.mark.parametrize("padding", ["unused_page_nan", "tail_finite_garbage"])
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_flash_attn_mla_paged_padding_contract(route, padding, monkeypatch):
-    """The paged-KV padding contract. Rows past seqused_k inside a partially used page must be
-    finite (TMA pages load them, and P = 0 times NaN is NaN), but may hold any finite garbage;
-    pages a batch entry does not use may hold anything, including NaN: an entry with
+    """The paged-KV padding contract. Rows past seqused_k inside a partially used page may hold
+    any garbage (NaN: test_flash_attn_mla_paged_tail_nan); pages a batch entry does not use
+    may hold anything, including NaN: an entry with
     seqused_k = 0 still loads a fully masked dummy tile from its first page-table entry, and the
     epilogue must write O = 0 for it rather than scale the accumulator. Either way the output
     equals the run with zero padding, bitwise."""
@@ -1184,6 +1184,175 @@ def test_flash_attn_mla_paged_padding_contract(route, padding, monkeypatch):
         if s_k == 0:
             assert torch.count_nonzero(out_bad[i]) == 0
             assert torch.isneginf(lse_bad[i]).all()
+
+
+
+@pytest.mark.parametrize("num_splits", [1, 0])
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+@pytest.mark.parametrize(
+    "route",
+    [
+        ("1cta_kb64", "1", 16, 1),  # kb64: decode, heads padded to 64
+        ("1cta_kb64", "1", 64, 1),
+        ("1cta", "1", 128, 1),      # 128-key mainloop
+        ("1cta", "1", 16, 2),       # 128-key mainloop, packed spec-decode rows
+        ("2cta", "0", 16, 1),       # heads padded to 64
+        ("2cta", "0", 128, 1),
+    ],
+    ids=lambda r: f"{r[0]}-h{r[2]}-sq{r[3]}",
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_paged_tail_nan(route, page_size, num_splits, monkeypatch):
+    """Rows past seqused_k in a sequence's last, partially used page may hold NaN (KV cache
+    pages are recycled, and vLLM / SGLang do not clear them). Every MLA route and page size
+    must give finite output, bitwise equal to the run with a zero tail. TMA pages (kb64:
+    page_size % 64 == 0; 1CTA / 2CTA: page_size == 128) load those rows with the block, and
+    P = 0 times a NaN V row is NaN, so the kernels zero-fill them."""
+    from unittest import mock
+
+    import flash_attn.cute.interface as fa_interface
+
+    if not IS_SM100:
+        pytest.skip()
+    kernel, flag, h, s_q = route
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", flag)
+    device, dtype = "cuda", torch.bfloat16
+    # tails of 6 / 40 / 1 / 63 / 0 rows at page 64; a full last page (256) and seqused_k = 0
+    k_lens = [70, 1000, 129, 4095, 256, 0]
+    b = len(k_lens)
+    pages_per = max(k_lens) // page_size + 1
+    num_pages = b * pages_per
+    torch.random.manual_seed(0)
+    k = torch.randn(num_pages, page_size, 1, 64, device=device, dtype=dtype) * 0.5
+    v = torch.randn(num_pages, page_size, 1, 512, device=device, dtype=dtype) * 0.5
+    page_table = torch.randperm(num_pages, device=device).to(torch.int32).view(b, pages_per)
+    q = torch.randn(b, s_q, h, 64, device=device, dtype=dtype) * 0.5
+    qv = torch.randn(b, s_q, h, 512, device=device, dtype=dtype) * 0.5
+    seqused_k = torch.tensor(k_lens, device=device, dtype=torch.int32)
+    k_clean, v_clean = k.clone(), v.clone()
+    k_nan, v_nan = k.clone(), v.clone()
+    if not is_fake_mode():
+        for i, s_k in enumerate(k_lens):
+            if s_k % page_size:
+                p, off = page_table[i, s_k // page_size].item(), s_k % page_size
+                for t in (k_clean, v_clean):
+                    t[p, off:] = 0
+                for t in (k_nan, v_nan):
+                    t[p, off:] = float("nan")
+
+    selected, select = [], fa_interface.select_mla_fwd_config
+
+    def capture(inputs):
+        selected.append(select(inputs))
+        return selected[-1]
+
+    def run(k_cache, v_cache):
+        with mock.patch.object(fa_interface, "select_mla_fwd_config", capture):
+            return _flash_attn_fwd(
+                q, k_cache, v_cache, qv=qv, page_table=page_table, seqused_k=seqused_k,
+                causal=True, num_splits=num_splits, return_lse=True,
+            )[:2]
+
+    out_clean, lse_clean = run(k_clean, v_clean)
+    out_nan, lse_nan = run(k_nan, v_nan)
+    assert all(c.kernel == kernel for c in selected), selected
+    if is_fake_mode():
+        return
+    assert torch.isfinite(out_nan).all(), (~torch.isfinite(out_nan)).float().mean()
+    assert torch.equal(out_nan, out_clean), (out_nan - out_clean).abs().max()
+    assert torch.equal(lse_nan, lse_clean)
+
+
+@pytest.mark.parametrize("num_splits", [1, 0])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize(
+    "route",
+    [
+        ("1cta_kb64", "1", 16, 1),
+        ("1cta_kb64", "1", 64, 1),
+        ("1cta", "1", 128, 1),      # 128-key mainloop
+        ("1cta", "1", 16, 2),       # 128-key mainloop, packed spec-decode rows
+        ("2cta", "0", 16, 1),
+        ("2cta", "0", 128, 1),
+    ],
+    ids=lambda r: f"{r[0]}-h{r[2]}-sq{r[3]}",
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_flash_attn_mla_paged_varlen_empty(route, page_size, num_splits, monkeypatch):
+    """Varlen decode (cu_seqlens_q) with mostly empty sequences, as DP-attention or graph
+    padding produces: 1023 batch entries, 64 with query tokens. The varlen scheduler pads
+    every batch entry by up to one (cluster) tile, so the per-CTA tensormap workspace of TMA
+    pages must be sized from the batch count too, not only from the query tokens. Rows past
+    seqused_k hold NaN; the output must be finite, bitwise equal to the zero-tail run, and
+    match the dense run over the non-empty entries."""
+    from unittest import mock
+
+    import flash_attn.cute.interface as fa_interface
+
+    if not IS_SM100:
+        pytest.skip()
+    kernel, flag, h, s_q = route
+    monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", flag)
+    device, dtype = "cuda", torch.bfloat16
+    b, n_live = 1023, 64
+    torch.random.manual_seed(0)
+    live = sorted(torch.randperm(b)[:n_live].tolist())
+    seqlens_q = [0] * b
+    for i in live:
+        seqlens_q[i] = s_q
+    k_lens = [int(x) for x in torch.randint(1, 3 * page_size, (b,))]
+    pages_per = max(k_lens) // page_size + 1
+    num_pages = b * pages_per
+    k = torch.randn(num_pages, page_size, 1, 64, device=device, dtype=dtype) * 0.5
+    v = torch.randn(num_pages, page_size, 1, 512, device=device, dtype=dtype) * 0.5
+    page_table = torch.randperm(num_pages, device=device).to(torch.int32).view(b, pages_per)
+    total_q = sum(seqlens_q)
+    q = torch.randn(total_q, h, 64, device=device, dtype=dtype) * 0.5
+    qv = torch.randn(total_q, h, 512, device=device, dtype=dtype) * 0.5
+    seqused_k = torch.tensor(k_lens, device=device, dtype=torch.int32)
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), device=device, dtype=torch.int32
+    )
+    k_clean, v_clean = k.clone(), v.clone()
+    k_nan, v_nan = k.clone(), v.clone()
+    if not is_fake_mode():
+        for i, s_k in enumerate(k_lens):
+            if s_k % page_size:
+                p, off = page_table[i, s_k // page_size].item(), s_k % page_size
+                for t in (k_clean, v_clean):
+                    t[p, off:] = 0
+                for t in (k_nan, v_nan):
+                    t[p, off:] = float("nan")
+
+    selected, select = [], fa_interface.select_mla_fwd_config
+
+    def capture(inputs):
+        selected.append(select(inputs))
+        return selected[-1]
+
+    def run(q_, k_cache, v_cache, **kw):
+        with mock.patch.object(fa_interface, "select_mla_fwd_config", capture):
+            return _flash_attn_fwd(
+                q_, k_cache, v_cache, causal=True, num_splits=num_splits, return_lse=True, **kw
+            )[:2]
+
+    varlen = dict(qv=qv, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=s_q,
+                  page_table=page_table, seqused_k=seqused_k)
+    out_clean, lse_clean = run(q, k_clean, v_clean, **varlen)
+    out_nan, lse_nan = run(q, k_nan, v_nan, **varlen)
+    live_t = torch.tensor(live, device=device)
+    out_dense, _ = run(
+        q.view(n_live, s_q, h, 64), k_clean, v_clean, qv=qv.view(n_live, s_q, h, 512),
+        page_table=page_table[live_t], seqused_k=seqused_k[live_t],
+    )
+    assert all(c.kernel == kernel for c in selected), selected
+    if is_fake_mode():
+        return
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_nan).all(), (~torch.isfinite(out_nan)).float().mean()
+    assert torch.equal(out_nan, out_clean), (out_nan - out_clean).abs().max()
+    assert torch.equal(lse_nan, lse_clean)
+    torch.testing.assert_close(out_clean, out_dense.flatten(0, 1), atol=2e-2, rtol=2e-2)
 
 
 def rect_topk_indices(batch_size, seqlen_q, seqlen_k, topk_len, causal, device, *,
