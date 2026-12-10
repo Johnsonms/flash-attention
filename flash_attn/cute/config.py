@@ -1882,8 +1882,10 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
     elif device_capacity == 9 and inputs.mxfp8_path is None:
-        # SM90 SplitKV: the occupancy rule below picked the fastest measured split count on
-        # the decode shapes swept (hd128/hd256, b1/b8, 8K context, 1.2-9x over unsplit).
+        # SM90 SplitKV with the occupancy rule. On H100 it was never slower than unsplit
+        # (GPU time, kernel + combine) over 1419 shapes: page size 1/64/128 and dense KV,
+        # causal, non-causal and a 1023 window, bf16 and fp16, seqlen_q 1 to 2048, hd64-256,
+        # batch 1-64, context 512-32K, except for one case excluded below.
         num_splits = (
             1
             if inputs.use_block_sparsity
@@ -1891,6 +1893,10 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
             or inputs.has_caller_scheduler_metadata
             else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
         )
+        # A 2-way split of a short KV range (under 16 N blocks, e.g. 1K context) measured up
+        # to 14% slower: the extra combine costs more than the shorter loop saves.
+        if num_splits == 2 and num_n_blocks < 16:
+            num_splits = 1
     elif not is_sm100_family or inputs.mxfp8_path is not None:
         # Only SM90 and SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
