@@ -440,9 +440,21 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
 
     Returns (causal, local, window_size_left, window_size_right).
     """
-    if window_size_left is not None and window_size_left < 0:
+    if causal and window_size_left is not None and window_size_left < -1:
+        # FA2/FA3 read such a side as unbounded; here it is an offset left of the diagonal.
+        raise ValueError(
+            "causal=True does not accept window_size_left < -1 (an offset left of the diagonal); "
+            f"use -1 or None for an unbounded left side (got {window_size_left})"
+        )
+    # vLLM fork: causal / local block ranges compose with a mask_mod (the kernel applies
+    # both), so the window is normalized as without one instead of being passed through.
+    # None (the default) or -1 means unbounded, per side. Other negative bounds are offsets
+    # (FA2/FA3 treat any negative side as unbounded; FA4 does not): e.g.
+    # for sq = sk, (7, -8) selects keys [i - 7, i - 8], an intentionally empty window, and
+    # (3, -2) selects [i - 3, i - 2]. They must reach the kernel unchanged.
+    if window_size_left == -1:
         window_size_left = None
-    if window_size_right is not None and window_size_right < 0:
+    if window_size_right == -1:
         window_size_right = None
     if causal:
         window_size_right = 0
@@ -458,17 +470,21 @@ def _resolve_causal_local_window(causal, window_size_left, window_size_right, ma
 
 
 def _clamp_local_window(local, window_size_left, window_size_right, max_seqlen_q, max_seqlen_k):
-    """Clamp each local window side to the longest sequence it can see.
+    """Clamp each local window side to the range where it still changes the mask.
 
-    A left side of at least seqlen_k - 1, or a right side of at least seqlen_q - 1, masks nothing,
-    so clamping keeps the result. The kernels add the sides to positions in 32 bits
-    (block_info.py, mask.py), so an unclamped huge side such as 2**31 - 1 would wrap.
+    Query row i of a sequence sees keys [i + sk - sq - left, i + sk - sq + right]. A left side of
+    at least seqlen_k - 1, or a right side of at least seqlen_q - 1, masks nothing; a left side of
+    at most -seqlen_q, or a right side of at most -seqlen_k, masks every key of every row. Each
+    sequence's lengths are at most the max bounds, so clamping to [-max_seqlen_q, max_seqlen_k]
+    (left) and [-max_seqlen_k, max_seqlen_q] (right) keeps the result for every sequence. The
+    kernels add the sides to positions in 32 bits (block_info.py, mask.py), so an unclamped huge
+    side such as 2**31 - 1 or -2**31 would wrap.
     """
     if local:
         if window_size_left is not None:
-            window_size_left = min(window_size_left, max_seqlen_k)
+            window_size_left = max(min(window_size_left, max_seqlen_k), -max_seqlen_q)
         if window_size_right is not None:
-            window_size_right = min(window_size_right, max_seqlen_q)
+            window_size_right = max(min(window_size_right, max_seqlen_q), -max_seqlen_k)
     return window_size_left, window_size_right
 
 
@@ -1195,6 +1211,10 @@ def _flash_attn_fwd(
         _validate_tensor(lse, "lse", lse_shape, torch.float32, device)
         validate_output_layout(lse, "lse", align_bytes=4)
 
+    causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
+        causal, window_size_left, window_size_right, mask_mod
+    )
+
     # A paged sequence is bounded by its page-table row, not the shared KV pool, so there is no
     # key if either the pool (seqlen_k) or the page-table row (k_capacity) is empty.
     k_capacity = page_table.shape[1] * page_size if page_table is not None else seqlen_k
@@ -1258,9 +1278,6 @@ def _flash_attn_fwd(
         )
     use_block_sparsity = block_sparse_tensors is not None
 
-    causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
-        causal, window_size_left, window_size_right, mask_mod
-    )
     q_capacity = seqlen_q if cu_seqlens_q is None else total_q
     # The kernels get the clamped sides. Config selection keeps the window as given, as
     # get_scheduler_metadata sees it, so caller-built metadata matches the forward's split count.
@@ -2962,6 +2979,12 @@ def _flash_attn_bwd(
     if learnable_sink is not None:
         assert arch // 10 in [9, 10, 11], "Learnable sink backward is supported on SM90 and SM100/SM110"
         assert lse is not None, "learnable_sink backward requires LSE"
+    window_size = [window_size_left, window_size_right]
+    # Resolve as the forward does (vLLM fork: causal and the window compose with a mask_mod, in
+    # the forward and in the backward).
+    causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
+        causal, window_size_left, window_size_right, mask_mod
+    )
     if q.numel() == 0 or k.numel() == 0:
         dq = torch.zeros_like(q) if dq is None else dq.zero_()
         dk = torch.zeros_like(k) if dk is None else dk.zero_()
@@ -2977,11 +3000,6 @@ def _flash_attn_bwd(
     num_head, head_dim = q.shape[-2:]
     num_head_kv = k.shape[-2]
     head_dim_v = v.shape[-1]
-
-    window_size = [window_size_left, window_size_right]
-    causal, local, window_size_left, window_size_right = _resolve_causal_local_window(
-        causal, window_size_left, window_size_right
-    )
 
     if arch // 10 == 12:
         assert not (block_sparse_tensors is not None), "Block sparsity backward not supported on SM 12.0"
@@ -4710,6 +4728,15 @@ def flash_attn_func(
 ):
     """Compute attention.
 
+    window_size: (left, right) key offsets around each query's diagonal, aligned bottom-right:
+        query row i of a sequence attends to keys [i + sk - sq - left, i + sk - sq + right].
+        None or -1 on a side means unbounded on that side, so (-1, 0) is causal and (-1, -1) is
+        no window, and (3, -1) attends to every key from i + sk - sq - 3 on, later keys included.
+        Any other negative value is an offset: for sq = sk, (3, -2) selects [i - 3, i - 2]. With
+        causal=True a negative left side other than -1 is an error, also with a mask_mod or empty
+        inputs. A window may be empty (that row's O is 0 and its LSE is the learnable sink, or
+        -inf without one). An offset of exactly -1 cannot be expressed.
+
     learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
 
     scales: dequantization scales of low-precision Q/K/V, forward-only; None for unscaled inputs
@@ -4817,6 +4844,15 @@ def flash_attn_varlen_func(
 ):
     """
     Tensor arguments:
+        window_size: (left, right) key offsets around each query's diagonal, aligned
+            bottom-right per sequence: query row i attends to keys
+            [i + sk - sq - left, i + sk - sq + right]. None or -1 on a side means unbounded on
+            that side, so (-1, 0) is causal and (-1, -1) is no window, and (3, -1) attends to
+            every key from i + sk - sq - 3 on, later keys included. Any other negative value is
+            an offset: for sq = sk, (3, -2) selects [i - 3, i - 2]. With causal=True a negative
+            left side other than -1 is an error, also with a mask_mod or empty inputs. A window
+            may be empty (that row's O is 0 and its LSE is the learnable sink, or -inf without
+            one). An offset of exactly -1 cannot be expressed.
         learnable_sink: one extra softmax logit per query head; forward-only on SM8x/SM12x.
         q:  (total_q, nheads,   hdim)   or (batch, seqlen_q, nheads,   hdim)
         k:  (total_k, nheads_k, hdim)   or (batch, seqlen_k, nheads_k, hdim)
