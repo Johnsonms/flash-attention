@@ -1006,11 +1006,11 @@ def test_flash_attn_output(
         pack_gqa_vals = [True] if has_qv else [False, True, None] if not TEST_BWD_ONLY else [False]
         # SplitKV is not supported for hdim >= 192, except hd256 on SM100
         # pack_gqa_vals = [False]
-        split_hdim_ok = d < 192 or (IS_SM100 and d == 256 and dv == 256)
+        split_hdim_ok = d < 192 or (IS_SM100 and d == 256 and dv == 256) or (IS_SM90 and d == dv)
         num_splits_vals = [1, 3] if split_hdim_ok and not DISABLE_SPLIT and not TEST_BWD_ONLY and not has_qv else [1]
         for pack_gqa, num_splits in itertools.product(pack_gqa_vals, num_splits_vals):
-            # SplitKV not supported on SM90/SM120 - skip this iteration
-            if (IS_SM90 or IS_SM120) and num_splits > 1:
+            # SplitKV not supported on SM120 - skip this iteration
+            if IS_SM120 and num_splits > 1:
                 continue
             if IS_SM100 and (d >= 192 and dv >= 192) and not (d == 256 and dv == 256):
                 continue
@@ -1906,14 +1906,14 @@ def test_flash_attn_varlen_output(
         # pack_gqa_vals = [False]
         # num_splits_vals = [1, 3]
         # SplitKV is not supported for hdim >= 192, except hd256 on SM100
-        split_hdim_ok = d < 192 or (IS_SM100 and d == 256 and dv == 256)
+        split_hdim_ok = d < 192 or (IS_SM100 and d == 256 and dv == 256) or (IS_SM90 and d == dv)
         num_splits_vals = [1, 3] if split_hdim_ok and not DISABLE_SPLIT and not TEST_BWD_ONLY else [1]
         precompute_metadata_vals = [False, True]
         for pack_gqa, num_splits, precompute_metadata in itertools.product(
             pack_gqa_vals, num_splits_vals, precompute_metadata_vals
         ):
-            # SplitKV not supported on SM90/SM120 - skip this iteration
-            if (IS_SM90 or IS_SM120) and num_splits > 1:
+            # SplitKV not supported on SM120; SM90 SplitKV has no per-sequence split metadata.
+            if (IS_SM120 or (IS_SM90 and precompute_metadata)) and num_splits > 1:
                 continue
             if precompute_metadata and is_fake_mode():
                 continue
@@ -2785,8 +2785,8 @@ def test_flash_attn_kvcache(
         for num_splits, precompute_metadata in itertools.product(
             num_splits_vals, precompute_metadata_vals
         ):
-            # SplitKV not supported on SM90/SM120 - skip this iteration
-            if (IS_SM90 or IS_SM120) and num_splits > 1:
+            # SplitKV not supported on SM120; SM90 SplitKV has no per-sequence split metadata.
+            if (IS_SM120 or (IS_SM90 and precompute_metadata)) and num_splits > 1:
                 continue
             if precompute_metadata and is_fake_mode():
                 continue
@@ -3615,8 +3615,8 @@ def test_flash_attn_paged_padding_contract(
     seqused_k in a partially used page may hold finite garbage; pages an entry does not use may
     hold NaN, including pages assigned to an empty entry. The output
     equals the run with zero padding, bitwise, and is 0 with LSE = -inf for empty entries."""
-    if IS_SM90 and (backend == "swapab" or num_splits > 1):
-        pytest.skip("SM90 supports only the standard backend with one split")
+    if IS_SM90 and backend == "swapab":
+        pytest.skip("SM90 supports only the standard backend")
     if backend == "swapab":
         require_swapab(monkeypatch)
     else:
