@@ -211,6 +211,8 @@ def test_empty_kv_bounds(page, num_splits, inverted):
     # splits, bounds that drop blocks change which blocks each split gets (and with that the
     # combine's summation order), so the kept rows match to rounding only; the empty rows are
     # still exact.
+    if num_splits > 1 and torch.cuda.get_device_capability()[0] == 9:
+        pytest.skip("SM90 has no SplitKV forward yet")  # drop once SM90 SplitKV lands
     torch.manual_seed(0)
     dev, heads_q, heads_kv, d, cut = "cuda", 16, 8, 128, 300
     seqlen_q, seqlen_k = [1024, 700], [1024, 1500]
@@ -328,7 +330,10 @@ def test_kv_bounds_backward_unchanged():
     grads = {}
     for with_bounds in (False, True):
         q, k, v = window_inputs(heads_q=4, heads_kv=4, seqlen=1024, requires_grad=True)
-        out = flash_attn_func(q, k, v, mask_mod=make_window_mask(with_bounds, cut=300))[0]
+        # deterministic: the SM90 backward's dQ is not bit-reproducible run to run otherwise.
+        out = flash_attn_func(
+            q, k, v, mask_mod=make_window_mask(with_bounds, cut=300), deterministic=True
+        )[0]
         torch.manual_seed(1)
         out.backward(torch.randn_like(out))
         grads[with_bounds] = (out.detach(), q.grad, k.grad, v.grad)
