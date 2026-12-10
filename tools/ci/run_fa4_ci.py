@@ -31,6 +31,7 @@ DEFAULT_TEST_TARGETS = (
     "tests/cute/test_window_normalization.py",
     "tests/cute/test_window_offsets.py",
     "tests/cute/test_fwd_detach.py",
+    "tests/cute/test_tmem_barrier.py::test_tmem_mla_handoff_unaligned",
     "tests/cute/test_flash_attn_varlen.py::test_varlen_backward_ignores_nan_padded_q_or_do",
     "tests/cute/test_flash_attn_varlen.py::test_backward_seqused_q_ignores_nan_padding",
 )
