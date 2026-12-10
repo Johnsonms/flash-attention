@@ -30,6 +30,7 @@ DEFAULT_TEST_TARGETS = (
     "tests/cute/test_cuda_graph.py",
     "tests/cute/test_utils.py",
     "tests/cute/test_cache_utils.py",
+    "tests/cute/test_mask_mod_kv_bounds.py",
     "tests/cute/test_flash_attn_varlen.py::test_varlen_backward_ignores_nan_padded_q_or_do",
     "tests/cute/test_flash_attn_varlen.py::test_backward_seqused_q_ignores_nan_padding",
 )
