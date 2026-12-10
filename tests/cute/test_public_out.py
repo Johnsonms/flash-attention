@@ -23,6 +23,12 @@ gpu = pytest.mark.skipif(
     not torch.cuda.is_available() or USE_FAKE_TENSOR, reason="runs kernels on real GPU tensors"
 )
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
+_MAJOR = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else None
+# Paths the forward supports only on some archs (it rejects them elsewhere with an assert).
+sm100_fp8 = pytest.mark.skipif(_MAJOR != 10, reason="FA4 FP8 forward is SM100-only")
+sm100_mla512 = pytest.mark.skipif(
+    _MAJOR not in (10, 11), reason="hdim 512 MLA (qv / shared KV) is SM100/SM110-only"
+)
 
 SEED = 20261210
 
@@ -112,6 +118,7 @@ def test_paged_kvcache_out_matches(page_size, num_splits):
 
 
 @gpu
+@sm100_mla512
 def test_mla_absorbed_paged_out_matches():
     """Absorbed MLA (q rope 64, qv latent 512, 1 KV head): hdim_v 512 needs a 32-byte aligned out."""
     torch.manual_seed(SEED)
@@ -448,6 +455,7 @@ def test_paged_decode_cuda_graph_writes_out(num_splits):
 
 
 @gpu
+@sm100_fp8
 def test_fp8_out_matches():
     torch.manual_seed(SEED)
     q, k, v = (rand(2, 256, 4, 128).to(torch.float8_e4m3fn) for _ in range(3))
@@ -458,6 +466,7 @@ def test_fp8_out_matches():
 
 
 @gpu
+@sm100_mla512
 def test_shared_kv_mla_out_matches():
     """flash_attn_func with k is v (hdim 512) and no qv: q acts as qv."""
     torch.manual_seed(SEED)
@@ -468,6 +477,7 @@ def test_shared_kv_mla_out_matches():
 
 
 @gpu
+@sm100_mla512
 def test_shared_kv_mla_q_and_qv_out_matches():
     """k is v (hdim 512) with both q and a differently shaped qv: the forward runs on qv, so out
     takes qv's shape (8 heads), not q's (16)."""
@@ -514,6 +524,7 @@ def test_inference_tensor_out_in_inference_mode_matches():
 
 
 @gpu
+@sm100_mla512
 def test_shared_kv_mla_q_none_paged_out_matches():
     """flash_attn_varlen_func(None, kv, kv, qv=...) over paged KV."""
     torch.manual_seed(SEED)
