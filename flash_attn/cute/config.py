@@ -271,31 +271,38 @@ def select_sm90_tile(
 
     When sparse_block_size_q is set, tile_m must divide it. For head_dim <= 96 the
     optimal tile_m=192 is used when compatible, otherwise we fall back to 128.
+
+    The table is keyed on head_dim and tuned for head_dim_v == head_dim. A wider V
+    (head_dim_v > head_dim) can make the tile too large: tile_m=192 runs out of registers
+    for the O accumulator above head_dim_v 192, and fit_sm90_fwd_tile_to_smem shrinks a tile
+    that does not fit in shared memory.
     """
+    use_tile_m_192 = head_dim_v <= 192 and (
+        sparse_block_size_q is None or sparse_block_size_q % 192 == 0
+    )
     if head_dim <= 64:
         # C++: 192×192 non-causal, 192×128 causal/local.
         # Python: 192×128 RS+OL is consistently best across seqlens.
-        if sparse_block_size_q is not None and sparse_block_size_q % 192 != 0:
-            return 128, 128, True, True
-        return 192, 128, True, True
+        tile = (192, 128, True, True) if use_tile_m_192 else (128, 128, True, True)
     elif head_dim <= 96:
         # C++: 192×144 noRS+OL for all cases.
         # Python: RS is catastrophic with 192× tiles (~300 vs ~600 TFLOPS).
         # noRS+OL is always required. Causal: 192×128 slightly better short seqlen.
-        if sparse_block_size_q is not None and sparse_block_size_q % 192 != 0:
-            return 128, 128, False, True
-        if is_causal or is_local:
-            return 192, 128, False, True
+        if not use_tile_m_192:
+            tile = (128, 128, False, True)
+        elif is_causal or is_local:
+            tile = (192, 128, False, True)
         else:
-            return 192, 144, False, True
+            tile = (192, 144, False, True)
     elif head_dim <= 128:
-        return 128, 128, True, True
+        tile = (128, 128, True, True)
     elif head_dim <= 192:
         tile_n = 96 if is_local else (128 if head_dim_v <= 128 else 112)
-        return 128, tile_n, True, True
+        tile = (128, tile_n, True, True)
     else:  # hdim 256
         tile_n = 64 if is_local else 80
-        return 128, tile_n, True, True
+        tile = (128, tile_n, True, True)
+    return tile
 
 
 def fit_tile_to_block_sparsity(
@@ -307,6 +314,54 @@ def fit_tile_to_block_sparsity(
     if sparse_block_size_kv < tile_n and sparse_block_size_kv % 16 == 0:
         tile_n = sparse_block_size_kv
     return tile_m, tile_n
+
+
+def fit_sm90_fwd_tile_to_smem(
+    inputs: FwdHeuristicInputs, tile_m: int, tile_n: int, mma_pv_is_rs: bool
+) -> tuple[int, int]:
+    """Shrink a default SM90 forward tile that does not fit in shared memory.
+
+    Only wider V (head_dim_v > head_dim) needs this; a tile that fits is returned unchanged.
+    The result keeps the caller's constraints: tile_m divides the sparse Q block, tile_n divides
+    the sparse KV block and seqlen_k_per_split, and paged KV keeps its TMA path
+    (tile_n == page_size) when the default had it, by a smaller tile_m. Otherwise the largest
+    fitting tile wins (then the larger tile_m). Raises ValueError when nothing fits.
+    """
+    head_dim, head_dim_v = inputs.head_dim, inputs.head_dim_v
+
+    def fits(m: int, n: int) -> bool:
+        return sm90_fwd_tile_smem_bytes(m, n, mma_pv_is_rs, head_dim, head_dim_v) <= SM90_SMEM_BYTES
+
+    if fits(tile_m, tile_n):
+        return tile_m, tile_n
+    sparse_q, sparse_kv = inputs.sparse_q_block_size, inputs.sparse_kv_block_size
+    tile_ms = [m for m in (192, 128, 64) if m <= tile_m and (sparse_q is None or sparse_q % m == 0)]
+    if inputs.page_size is not None and inputs.page_size == tile_n:
+        # Paged TMA needs tile_n == page_size; without TMA, head dims must be multiples of 16.
+        for m in tile_ms:
+            if fits(m, tile_n):
+                return m, tile_n
+        if head_dim % 16 != 0 or head_dim_v % 16 != 0:
+            raise ValueError(
+                f"No SM90 forward tile with tile_n = page_size = {tile_n} fits shared memory at "
+                f"head dims {(head_dim, head_dim_v)}, and paged KV without TMA requires head "
+                "dimensions divisible by 16"
+            )
+
+    def tile_n_allowed(n: int) -> bool:
+        return all(size is None or size % n == 0 for size in (sparse_kv, inputs.seqlen_k_per_split))
+
+    candidates = [
+        (m, n) for m in tile_ms for n in range(tile_n, 0, -16) if tile_n_allowed(n) and fits(m, n)
+    ]
+    if candidates:
+        # Largest tile, then the larger tile_m.
+        return max(candidates, key=lambda mn: (mn[0] * mn[1], mn[0]))
+    raise ValueError(
+        f"No SM90 forward tile fits shared memory at head dims {(head_dim, head_dim_v)} with "
+        f"sparse blocks {(sparse_q, sparse_kv)}, page size {inputs.page_size} and "
+        f"seqlen_k_per_split {inputs.seqlen_k_per_split}"
+    )
 
 
 # === SM100 TUNING KNOBS (agent-editable) ===
@@ -842,6 +897,8 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
         tile_m, tile_n = fit_tile_to_block_sparsity(
             tile_m, tile_n, inputs.sparse_q_block_size, inputs.sparse_kv_block_size
         )
+    if inputs.device_capacity == 9:
+        tile_m, tile_n = fit_sm90_fwd_tile_to_smem(inputs, tile_m, tile_n, mma_pv_is_rs)
     # Flattened varlen metadata has one entry per Q tile and cannot split a Q block.
     fixed_sparse_m = (
         inputs.device_capacity in (8, 12)
@@ -2228,6 +2285,14 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 raise ValueError("SM8x/SM12x paged KV requires head dimensions divisible by 8")
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
+        if capacity == 9 and (smem_bytes := sm90_fwd_smem_bytes(config, inputs)) > SM90_SMEM_BYTES:
+            # Otherwise the launch fails with cudaErrorInvalidValue (CUDA_LAUNCH_INVALID_CONFIG).
+            raise ValueError(
+                f"SM90 forward tile {(config.tile_m, config.tile_n)} at head dims "
+                f"{(inputs.head_dim, inputs.head_dim_v)} needs {smem_bytes} bytes of shared "
+                f"memory (Q, two K/V stages{'' if config.mma_pv_is_rs else ', P'}); SM90 "
+                f"provides {SM90_SMEM_BYTES}"
+            )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
@@ -3595,6 +3660,40 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 
 # Per-CTA dynamic shared memory on SM90.
 SM90_SMEM_BYTES = 227 * 1024
+
+
+def sm90_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage for a selected config."""
+    return sm90_fwd_tile_smem_bytes(
+        config.tile_m, config.tile_n, config.mma_pv_is_rs, inputs.head_dim, inputs.head_dim_v
+    )
+
+
+def sm90_fwd_tile_smem_bytes(
+    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
+
+    The interface builds the SM90 forward with num_stages=2 and Q_in_regs=False and 2-byte
+    elements; head dims are padded to a multiple of 16. The epilogue writes O into sQ's
+    buffer, which is sized for the larger of Q and O.
+    """
+    element_bytes = 2  # FP16 / BF16
+    num_stages = 2
+    tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
+    buffers = (  # (bytes, alignment)
+        (8 * 2, 8),  # Q mbarriers
+        (8 * 2 * num_stages, 8),  # K mbarriers
+        (8 * 2 * num_stages, 8),  # V mbarriers
+        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
+        (tile_m * max(tile_hdim, tile_hdimv) * element_bytes, 1024),  # sQ, also holds sO
+        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
+        (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    )
+    total = 0
+    for size, align in buffers:
+        total = round_up(total, align) + size
+    return total
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:
