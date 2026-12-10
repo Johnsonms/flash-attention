@@ -21,7 +21,7 @@ from cutlass._mlir.dialects import nvvm, llvm
 from cutlass.cute.runtime import from_dlpack
 
 
-_MIXER_ATTRS = ("__vec_size__",)
+_MIXER_ATTRS = ("__vec_size__", "__kv_bounds__")
 
 # Deepest chain of nested functions (helpers calling helpers) hash_callable keys by code. A
 # deeper graph gets main's shallow key (see hash_callable). A constant, not the interpreter's
@@ -550,7 +550,8 @@ def hash_callable(
     hasher = hashlib.sha256(base_hash.encode())
 
     for attr, val in zip(mixer_attrs, mixer_values):
-        hasher.update(f"{attr}={val!r}".encode())
+        key = hash_callable(val) if callable(val) else repr(val)
+        hasher.update(f"{attr}={key}".encode())
 
     return hasher.hexdigest()
 
