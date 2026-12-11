@@ -28,6 +28,9 @@ from flash_attn.cute.config import (
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
     SM90_SMEM_BYTES,
+    sm90_fwd_tile_smem_bytes,
+    fit_tile_to_block_sparsity,
+    select_sm90_tile,
     sm90_fwd_smem_bytes,
     validate_fwd_config,
 )
@@ -1250,6 +1253,134 @@ def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
     few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
     causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
     assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+_SM90_MASKING = {
+    "none": {},
+    "causal": dict(causal=True),
+    "local": dict(local=True, window_size_left=256, window_size_right=0),
+}
+
+
+@pytest.mark.parametrize("masking", list(_SM90_MASKING))
+def test_sm90_default_fwd_tile_fits_shared_memory_all_head_dims(masking):
+    # The tile table is keyed on head_dim; head_dim_v can be anything the interface admits.
+    for d, dv in itertools.product(range(8, 257, 8), repeat=2):
+        inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **_SM90_MASKING[masking])
+        config = select_fwd_config(inputs)
+        assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES, (d, dv, config)
+        # tile_m 192 runs out of registers for the O accumulator above head_dim_v 192.
+        assert config.tile_m < 192 or dv <= 192, (d, dv, config)
+        validate_fwd_config(config, inputs)
+
+
+# Defaults for a wider V that main got wrong on H100: (64, 256) and (96, 256) failed in ptxas
+# (tile_m 192), (96, 192) and (192, 256) failed to launch (shared memory).
+@pytest.mark.parametrize(
+    ("d", "dv", "tile"),
+    [
+        (64, 256, (128, 128)),
+        (96, 192, (192, 112)),
+        (96, 256, (128, 112)),
+        (192, 256, (128, 96)),
+    ],
+)
+def test_sm90_default_fwd_tile_for_wider_v(d, dv, tile):
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, causal=True))
+    assert (config.tile_m, config.tile_n) == tile
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("sparse_block", [(128, 128), (192, 128), (192, 144)])
+def test_sm90_default_fwd_tile_fits_shared_memory_block_sparse(sparse_block, varlen):
+    # SM90 block sparsity maps one sparse KV block to one tile (no KV subtiles), and varlen
+    # block sparsity needs the sparse Q block to equal tile_m. The shared-memory fit keeps
+    # tile_n (and, for varlen, tile_m) and raises when that tile cannot fit.
+    sparse_q, sparse_kv = sparse_block
+    for d, dv in itertools.product(range(16, 257, 16), repeat=2):
+        inputs = make_inputs(
+            device_arch=90, head_dim=d, head_dim_v=dv, use_block_sparsity=True,
+            sparse_q_block_size=sparse_q, sparse_kv_block_size=sparse_kv, has_cu_seqlens_q=varlen,
+        )
+        table_m, table_n = fit_tile_to_block_sparsity(
+            *select_sm90_tile(d, dv, False, False, sparse_q)[:2], sparse_q, sparse_kv
+        )
+        try:
+            config = select_fwd_config(inputs)
+        except ValueError as e:
+            assert "No SM90 forward tile with tile_n = sparse KV block" in str(e), (d, dv)
+            assert dv > d, (d, dv)
+            continue
+        assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES, (d, dv, config)
+        assert config.tile_n == table_n and sparse_q % config.tile_m == 0, (d, dv, config)
+        if varlen:
+            assert config.tile_m == table_m, (d, dv, config)
+
+
+@pytest.mark.parametrize("page_size", [64, 128, 144])
+def test_sm90_default_fwd_tile_fits_shared_memory_paged(page_size):
+    for d, dv in itertools.product(range(8, 257, 8), repeat=2):
+        inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, page_size=page_size)
+        base_tile_n = select_sm90_tile(d, dv, False, False, None)[1]
+        try:
+            config = select_fwd_config(inputs)
+        except ValueError as e:
+            # Non-TMA paged KV (page_size != tile_n) needs head dims divisible by 16, as on
+            # main; a default that had paged TMA never loses it to the fit.
+            assert "Non-TMA paged KV requires" in str(e) and page_size != base_tile_n, (d, dv)
+            continue
+        assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES, (d, dv, config)
+        if page_size == base_tile_n:
+            assert config.tile_n == page_size, (d, dv, config)
+
+
+@pytest.mark.parametrize(
+    ("d", "dv", "changes", "tile"),
+    [
+        # Main's tiles need more than 227 KiB here. Sparse keeps tile_n = sparse KV block,
+        # paged keeps tile_n = page_size (TMA).
+        (88, 248, dict(use_block_sparsity=True, sparse_q_block_size=128,
+                       sparse_kv_block_size=128), (64, 128)),
+        (72, 168, dict(page_size=144), (128, 144)),  # irregular head dims keep paged TMA
+        (72, 184, dict(page_size=128), (192, 128)),
+    ],
+)
+def test_sm90_fwd_tile_fit_keeps_sparse_and_paged_constraints(d, dv, changes, tile):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **changes)
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n) == tile
+    validate_fwd_config(config, inputs)
+
+
+def test_sm90_fwd_tile_fit_rejects_varlen_block_sparse_that_cannot_fit():
+    # Varlen block sparsity fixes both tile_m and tile_n; at (192, 256) the (128, 112) tile
+    # needs 250880 bytes, so selection raises before kernel construction (main launched it and
+    # failed with CUDA_LAUNCH_INVALID_CONFIG).
+    inputs = make_inputs(
+        device_arch=90, head_dim=192, head_dim_v=256, use_block_sparsity=True,
+        sparse_q_block_size=128, sparse_kv_block_size=112, has_cu_seqlens_q=True,
+    )
+    assert sm90_fwd_tile_smem_bytes(128, 112, True, 192, 256) == 250880
+    with pytest.raises(ValueError, match="No SM90 forward tile with tile_n = sparse KV block = 112"):
+        select_fwd_config(inputs)
+
+
+def test_sm90_fwd_smem_counts_o_end():
+    # The epilogue writes O at sQ's address, and O may run over sK and sP. At (72, 256) the
+    # (128, 128) tile keeps main's layout: O ends inside sP.
+    assert sm90_fwd_tile_smem_bytes(128, 128, False, 72, 256) == 226304
+    inputs = make_inputs(device_arch=90, head_dim=128, head_dim_v=256)
+    config = select_fwd_config(inputs._replace(requested_tile_m=128, requested_tile_n=128))
+    assert sm90_fwd_smem_bytes(config, inputs) == 230400
+    # At (8, 256) with (128, 176), O ends 50176 bytes past sP: the struct is padded to hold it
+    # (196608 bytes without O), which takes it over 227 KiB.
+    assert sm90_fwd_tile_smem_bytes(128, 176, True, 8, 256) == 246784
+    with pytest.raises(ValueError, match="needs 246784 bytes of shared memory"):
+        select_fwd_config(
+            make_inputs(device_arch=90, head_dim=8, head_dim_v=256)._replace(
+                requested_tile_m=128, requested_tile_n=176, requested_mma_pv_is_rs=True
+            )
+        )
 
 
 # Boundaries measured on H100: these tiles launch, one step wider fails with
