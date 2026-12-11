@@ -3976,8 +3976,7 @@ def test_flash_attn_varlen_fp8_kv_sink_lse_sm90(case, sink, nheads, num_splits):
         causal=True,
         learnable_sink=sinks,
         num_splits=num_splits,
-        k_descale=ones,
-        v_descale=ones,
+        scales=TensorwiseScales(None, ones, ones),
         fp8_kv_dequant=True,
         return_lse=True,
     )
