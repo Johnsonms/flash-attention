@@ -5293,7 +5293,7 @@ def _compile_fwd_combine(
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
-        num_threads=256,
+        num_threads=256, split_groups=split_groups,
     ):
         raise RuntimeError(
             "FlashAttention combine kernel cannot be implemented with given parameters"
