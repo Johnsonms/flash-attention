@@ -756,7 +756,7 @@ def _flash_attn_fwd(
             raise TypeError(
                 f"scales must be TensorwiseScales, BlockScales or None, got {type(scales).__name__}"
             )
-    has_descale = any(t is not None for t in descales)
+    has_descale = scales is not None and any(t is not None for t in descales)
     qk_blockscaled = block_scales is not None
     pv_blockscaled = qk_blockscaled and block_scales.v is not None
     sf_operands = (
@@ -969,7 +969,7 @@ def _flash_attn_fwd(
         requires_grad=requires_grad or any(t.requires_grad for t in aux_tensors or ()),
         has_aux_scalars=aux_scalars is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
-        pv_normalizer=PvNormalizer(pv_normalizer),
+        pv_normalizer=PvNormalizer(pv_normalizer) if qk_blockscaled else PvNormalizer.ROUNDED_P,
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
@@ -1764,7 +1764,11 @@ def _flash_attn_fwd(
                     tensormap_workspace,
                 ])
                 if not use_swapab:
-                    call_args.extend(t.view(torch.uint8) if t is not None else None for t in sf_operands)
+                    call_args.extend(
+                        (t.view(torch.uint8) if t is not None else None for t in sf_operands)
+                        if qk_blockscaled
+                        else sf_operands  # (None, None, None)
+                    )
                     call_args.append(v_bf16)
             elif arch // 10 in [8, 9, 12]:
                 call_args.extend([
