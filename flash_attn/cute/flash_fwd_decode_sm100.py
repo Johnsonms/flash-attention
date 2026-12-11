@@ -38,7 +38,7 @@ from flash_attn.cute.pack_gqa import pack_gqa_layout, select_modes
 from flash_attn.cute.paged_kv import resolve_paged_token
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
-from flash_attn.cute.softmax import apply_score_mod_inner
+from flash_attn.cute.softmax import apply_learnable_sink, apply_score_mod_inner
 from flash_attn.cute.mask import call_mask_mod
 from flash_attn.cute import utils
 from flash_attn.cute.utils import AuxData, scalar_to_ssa, ssa_to_scalar
@@ -321,6 +321,7 @@ class _SwapABCore:
         mCuSeqlensQ: cute.Tensor | None = None,
         mNumSplitsDynamic: cute.Tensor | None = None,  # (batch,) int32: splits per sequence
         tensormap_workspace: cute.Tensor | None = None,  # (num_ctas, 16) Int64 (ragged V only)
+        learnable_sink: cute.Tensor | None = None,  # (num_heads,) natural-log sink logit per Q head
     ):
         hdim = self.head_dim
         hdim_v = self.head_dim_v
@@ -523,6 +524,7 @@ class _SwapABCore:
             tile_sched_params,
             mVt_pv if const_expr(self.ragged_tma_V) else None,
             tensormap_workspace if const_expr(self.ragged_tma_V) else None,
+            learnable_sink,
         ).launch(
             grid=grid,
             block=(NUM_WG * WG_SIZE, 1, 1),
@@ -566,6 +568,7 @@ class _SwapABCore:
         tile_sched_params: SingleTileScheduler.Params,
         mV_gmem: cute.Tensor | None,
         tensormap_workspace: cute.Tensor | None,
+        learnable_sink: cute.Tensor | None,
     ):
         if const_expr(self.num_splits_dynamic):
             cute.arch.griddepcontrol_wait()  # the split counts
@@ -622,6 +625,7 @@ class _SwapABCore:
                 tile_sched_params.num_splits,
                 mV_gmem,
                 tensormap_workspace,
+                learnable_sink,
             )
 
     @cute.jit
@@ -657,6 +661,7 @@ class _SwapABCore:
         num_splits: Int32,
         mV_gmem: cute.Tensor | None,
         tensormap_workspace: cute.Tensor | None,
+        learnable_sink: cute.Tensor | None,
     ):
         """One split CTA: its contiguous KV block range (BlockInfo) of sequence bh_idx."""
         # Warp roles (see header): WG0 = MMA + TMA warps, WG1 / WG2 = softmax for even / odd KV blocks,
@@ -1565,6 +1570,9 @@ class _SwapABCore:
                 sRowMax,
                 sRowSumWarp,
                 mLSE_partial,
+                learnable_sink,
+                qhead_per_kvhead,
+                num_heads_kv,
             )
 
         # Free TMEM once every role is done with it.
@@ -1584,6 +1592,9 @@ class _SwapABCore:
         sRowMax: cute.Tensor,
         sRowSumWarp: cute.Tensor,
         mLSE_partial: cute.Tensor | None,
+        learnable_sink: cute.Tensor | None,
+        qhead_per_kvhead: Int32,
+        num_heads_kv: Int32,
     ):
         split_id, bh_idx = block_idx
         lane_owns_head = lane_idx < tile_hq
@@ -1602,6 +1613,18 @@ class _SwapABCore:
             inv_sum = Float32(0.0)
             if row_sum > Float32(0.0):
                 inv_sum = cute.arch.rcp_approx(row_sum)
+            if cutlass.const_expr(learnable_sink is not None):
+                # Split 0 owns the sink, as in the standard kernel, so the combine counts it once;
+                # an empty split 0 (or a fully masked head: row max -inf, sum 0) then gets O = 0
+                # and LSE = sink. The correction for a sink above the row max is folded into 1/L,
+                # so the accumulated O needs no separate rescale.
+                if split_id == 0 and lane_idx < qhead_per_kvhead:
+                    sink_idx = (bh_idx % num_heads_kv) * qhead_per_kvhead + lane_idx
+                    row_max_lane, row_sum, correction = apply_learnable_sink(
+                        row_max_lane, row_sum, Float32(learnable_sink[sink_idx])
+                    )
+                    if row_sum > Float32(0.0):
+                        inv_sum = correction * cute.arch.rcp_approx(row_sum)
             sRowMax[lane_idx] = inv_sum
             if cutlass.const_expr(mLSE_partial is not None):
                 if lane_idx < mLSE_partial.shape[1]:
@@ -1610,7 +1633,6 @@ class _SwapABCore:
                         lse = (row_max_lane + cute.math.log2(row_sum, fastmath=True)) * math.log(
                             2.0
                         )
-                    num_heads_kv = mLSE_partial.shape[2][0]
                     bh_coord = (bh_idx % num_heads_kv, bh_idx // num_heads_kv)
                     if bh_coord[1] < mLSE_partial.shape[2][1]:
                         mLSE_partial[split_id, lane_idx, bh_coord] = lse
@@ -1705,7 +1727,6 @@ class FlashAttentionForwardSm100SwapAB:
         for value in (
             mCuSeqlensK,
             mSeqUsedQ,
-            learnable_sink,
             descale_tensors,
             blocksparse_tensors,
             tile_count_semaphore,
@@ -1787,4 +1808,5 @@ class FlashAttentionForwardSm100SwapAB:
             mCuSeqlensQ,
             num_splits_dynamic_ptr,
             tensormap_workspace,
+            learnable_sink,
         )
