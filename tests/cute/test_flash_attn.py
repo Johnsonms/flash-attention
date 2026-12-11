@@ -541,6 +541,8 @@ def test_compile_flash_attn_varlen_sm90_keeps_fixed_splits(monkeypatch, num_spli
     reason="SM90 fixed-SplitKV cumulative-hint runtime test",
 )
 def test_flash_attn_varlen_sm90_fixed_split_cumsum_hint_parity(monkeypatch):
+    """SM90 fixed SplitKV: the unhinted forward matches the reference, and caller-built
+    scheduler metadata (the cumulative hint, dynamic splits, virtual batches) is rejected."""
     def fail_if_dynamic_metadata_is_requested(*args, **kwargs):
         pytest.fail("SM90 SplitKV must not request SM100 dynamic scheduler metadata")
 
@@ -602,16 +604,16 @@ def test_flash_attn_varlen_sm90_fixed_split_cumsum_hint_parity(monkeypatch):
         cu_total_splits_m_blocks=None,
         blocks_to_batch_idx=None,
     )
-    out_hint, lse_hint = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        scheduler_metadata=scheduler_metadata,
-        **kwargs,
-    )
-
-    torch.testing.assert_close(out_hint, out_control, rtol=0, atol=0)
-    torch.testing.assert_close(lse_hint, lse_control, rtol=0, atol=0)
+    # SM90 SplitKV rejects caller-built scheduler metadata on purpose (the fixed split count
+    # comes from the forward itself, so a caller's metadata could drop partials).
+    with pytest.raises(ValueError, match="does not support caller-built scheduler_metadata"):
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            scheduler_metadata=scheduler_metadata,
+            **kwargs,
+        )
 
     max_seqlen_q = int(q_lens.max().item())
     max_seqlen_k = int(k_lens.max().item())
@@ -660,8 +662,8 @@ def test_flash_attn_varlen_sm90_fixed_split_cumsum_hint_parity(monkeypatch):
     }
     for field, value in unsupported_metadata.items():
         with pytest.raises(
-            NotImplementedError,
-            match="SM90 SplitKV uses a fixed split count",
+            ValueError,
+            match="does not support caller-built scheduler_metadata",
         ):
             flash_attn_varlen_func(
                 q,
@@ -3979,8 +3981,7 @@ def test_flash_attn_varlen_fp8_kv_sink_lse_sm90(case, sink, nheads, num_splits):
         causal=True,
         learnable_sink=sinks,
         num_splits=num_splits,
-        k_descale=ones,
-        v_descale=ones,
+        scales=TensorwiseScales(None, ones, ones),
         fp8_kv_dequant=True,
         return_lse=True,
     )
