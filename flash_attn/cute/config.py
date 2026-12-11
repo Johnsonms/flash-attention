@@ -1482,6 +1482,16 @@ class SwapABPolicy:
     # lengths, so large (vLLM-style) page tables never take this rule.
     short_kv_max_tokens: int = 512
     short_kv_min_heads: int = 512
+    # With a learnable_sink, automatic selection also keeps the standard kernel for a sliding window
+    # of at most short_kv_max_tokens keys (gpt-oss SWA layers: window 128), at any batch size.
+    # Source: B200 CUDA-graph decode sweep with a sink (bf16, num_splits=0; head configs 64/8, 32/8,
+    # 16/16, 32/2 hd64 and 32/8, 64/8, 8/8, 16/1 hd128; batch 1-128; dense and varlen Q; dense and
+    # 128-token paged KV; windows 127-1023 in an 8K context and KV 255-32K without a window).
+    # SwapAB was slower in 126 of 160 shapes at window 127 (up to 2.55x) and in 30-44% of the shapes
+    # at windows 128-383 (up to 1.46x), with no simple split by head config, batch or layout; it was
+    # faster in 89% at windows 447 and 511 (geomean 0.72x), which this bound still leaves on the
+    # standard kernel, in 94% at window 1023 and in 97% without a window outside the rule above.
+    # Without a sink the window rule does not apply.
 
     def supports_head_dims(self, head_dim: int, head_dim_v: int) -> bool:
         """Tested and benchmarked head dims. Adding a shape needs tests and a decode benchmark."""
@@ -1535,7 +1545,6 @@ class SwapABPolicy:
         unsupported = {
             "cu_seqlens_k": inputs.has_cu_seqlens_k,
             "seqused_q": inputs.has_seqused_q,
-            "learnable_sink": inputs.has_learnable_sink,
             "block_sparse_tensors": inputs.use_block_sparsity,
             "aux_scalars": inputs.has_aux_scalars,
             "scheduler_metadata": inputs.has_caller_scheduler_metadata,
@@ -1579,11 +1588,23 @@ class SwapABPolicy:
 
     def slower_than_standard(self, inputs: FwdHeuristicInputs) -> bool:
         """Measured SwapAB losses that automatic selection avoids; see short_kv_max_tokens."""
-        return (
+        short_kv = (
             max(inputs.head_dim, inputs.head_dim_v) <= 128
             and self.seqlen_k_capacity(inputs) <= self.short_kv_max_tokens
             and inputs.batch_size * inputs.num_heads_kv >= self.short_kv_min_heads
         )
+        sink_short_window = (
+            inputs.has_learnable_sink
+            and inputs.local
+            and inputs.window_size_left is not None
+            and 0 <= inputs.window_size_left < self.short_kv_max_tokens
+        )
+        # Temporary: SM103 (B300) decode with a learnable_sink keeps the standard kernel. SwapAB was
+        # 2-17 % slower at ctx 1024 with batch >= 32 and 7-22 % slower for windows 511 / 1023 at
+        # batch 64-128 (bf16, hd64, 64/8 heads, 128-token pages), though 3-14 % faster at
+        # ctx >= 4K. An SM103 batch bound from a sweep like the B200 one above would replace this.
+        sm103_sink = inputs.device_arch == 103 and inputs.has_learnable_sink
+        return short_kv or sink_short_window or sm103_sink
 
     def per_sequence_splits(self, inputs: FwdHeuristicInputs) -> bool:
         """Whether SwapAB takes per-sequence split counts from the prepare-scheduler kernel.
