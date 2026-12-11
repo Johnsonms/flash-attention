@@ -166,6 +166,11 @@ def test_window_offsets_backward(window, sq, sk):
         assert all(t.abs().max().item() == 0 for t in got)
 
 
+@pytest.mark.skip(
+    reason="vLLM fork: causal and the window compose with a mask_mod instead of being ignored "
+    "(sparse MLA prefill passes causal=True with a mask_mod; R-SWA relies on the causal block "
+    "skip); test_causal_and_window_compose_with_mask_mod pins the fork rule"
+)
 @pytest.mark.parametrize("window", [(-2, -3), (-2, 0), (3, -2), (5, 5), (-1, -1)], ids=str)
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_window_ignored_with_mask_mod_forward_and_backward(window):
@@ -189,6 +194,43 @@ def test_window_ignored_with_mask_mod_forward_and_backward(window):
         err = (a.float() - r.float()).abs().max().item()
         assert err <= 1e-2 * max(1.0, r.float().abs().max().item()), f"{name}: {err}"
     assert all(t.abs().max().item() > 0 for t in got[1:])
+
+
+@pytest.mark.parametrize(
+    "causal,window",
+    [(True, (None, None)), (False, (16, 0)), (False, (40, -8)), (True, (24, None))],
+    ids=str,
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_causal_and_window_compose_with_mask_mod(causal, window):
+    """vLLM fork rule: causal and the window are applied together with a mask_mod (both mask
+    the same scores). The block-diagonal mask_mod is not causal itself, so dropping causal or the
+    window would let keys above the diagonal or outside the window through."""
+    from mask_mod_definitions import cute_block_diagonal_mask
+
+    torch.manual_seed(0)
+    b, s, h, d = 1, 256, 2, 64
+    q, k, v = (torch.randn(b, s, h, d, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    out, lse = flash_attn_func(q, k, v, causal=causal, window_size=window,
+                               mask_mod=cute_block_diagonal_mask, return_lse=True)
+    if is_fake_mode():
+        return
+    i = torch.arange(s, device="cuda")[:, None]
+    j = torch.arange(s, device="cuda")[None, :]
+    keep = (i // 128) == (j // 128)
+    left, right = window
+    if causal:
+        right = 0
+    if left is not None:
+        keep &= j >= i - left
+    if right is not None:
+        keep &= j <= i + right
+    sc = torch.einsum("qhd,khd->hqk", q[0].float(), k[0].float()) / math.sqrt(d)
+    sc = sc.masked_fill(~keep, float("-inf"))
+    lse_ref = torch.logsumexp(sc, -1)
+    p = torch.exp(sc - torch.where(torch.isinf(lse_ref), torch.zeros_like(lse_ref), lse_ref)[..., None])
+    out_ref = torch.einsum("hqk,khd->qhd", p.nan_to_num(0.0), v[0].float())
+    _check(out[0], lse[0], out_ref, lse_ref)
 
 
 @pytest.mark.parametrize("num_splits", [1, 3])
