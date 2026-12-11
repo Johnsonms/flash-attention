@@ -2014,7 +2014,7 @@ def _flash_attn_fwd(
             )
         descale_tensors_tensor = (
             descale_tensors_cls(q_descale_tensor, k_descale_tensor, v_descale_tensor)
-            if has_descale
+            if any(t is not None for t in (q_descale_tensor, k_descale_tensor, v_descale_tensor))
             else None
         )
 
