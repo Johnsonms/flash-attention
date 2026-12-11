@@ -233,6 +233,62 @@ class TestHashCallable:
         )
 
 
+class TestHashCallableCapturedFunctions:
+    """A captured Python function is keyed by its code, not by its address."""
+
+    @staticmethod
+    def _make_mask(threshold, strict=False):
+        if strict:
+
+            def keep(q_idx, kv_idx):
+                return kv_idx < q_idx - threshold
+        else:
+
+            def keep(q_idx, kv_idx):
+                return kv_idx <= q_idx - threshold
+
+        def mask_mod(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors):
+            return keep(q_idx, kv_idx)
+
+        return mask_mod
+
+    def test_new_helper_object_same_code_same_hash(self):
+        mask_a, mask_b = self._make_mask(3), self._make_mask(3)
+        assert (
+            mask_a.__closure__[0].cell_contents
+            is not mask_b.__closure__[0].cell_contents
+        )
+        assert hash_callable(mask_a) == hash_callable(mask_b)
+        assert hash_callable(mask_a) != hash_callable(self._make_mask(4))
+
+    def test_helper_code_affects_hash(self):
+        assert hash_callable(self._make_mask(3)) != hash_callable(
+            self._make_mask(3, strict=True)
+        )
+
+    def test_helper_as_default_keyed_by_code(self):
+        def make(strict):
+            helper = self._make_mask(3, strict)
+            return lambda q_idx, kv_idx, keep=helper: keep(
+                0, 0, q_idx, kv_idx, None, None
+            )
+
+        assert hash_callable(make(False)) == hash_callable(make(False))
+        assert hash_callable(make(False)) != hash_callable(make(True))
+
+    def test_cycle_terminates(self):
+        def make():
+            def even(n):
+                return n == 0 or odd(n - 1)
+
+            def odd(n):
+                return n != 0 and even(n - 1)
+
+            return even
+
+        assert hash_callable(make()) == hash_callable(make())
+
+
 class TestHashCallableIntegration:
     """Integration tests for hash_callable with flash attention."""
 
