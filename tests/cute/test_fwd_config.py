@@ -1405,3 +1405,40 @@ def test_sm90_fwd_rejects_tile_over_shared_memory(d, fits, over, over_bytes):
     tm, tn = over
     with pytest.raises(ValueError, match=f"needs {over_bytes} bytes of shared memory"):
         select_fwd_config(inputs._replace(requested_tile_m=tm, requested_tile_n=tn))
+
+
+@pytest.mark.parametrize(
+    ("d", "dv", "causal", "tile"),
+    [
+        # head_dim 72-96 non-causal at head_dim_v 120-128: (192, 144) -> (192, 128).
+        (96, 128, False, (192, 128)),
+        (88, 120, False, (192, 128)),
+        (96, 112, False, (192, 144)),
+        (96, 144, False, (192, 144)),
+        (96, 128, True, (192, 128)),  # causal already uses 128
+        # head_dim 104-128 at head_dim_v 248-256: (128, 128) -> (128, 96).
+        (128, 256, False, (128, 96)),
+        (120, 248, True, (128, 96)),
+        (112, 240, False, (128, 128)),
+    ],
+)
+def test_sm90_wider_v_tile_n(d, dv, causal, tile):
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, causal=causal))
+    assert (config.tile_m, config.tile_n) == tile
+
+
+@pytest.mark.parametrize(
+    ("changes", "tile_n"),
+    [
+        # Sparse blocks, paged TMA and local windows keep the table's tile_n.
+        (dict(page_size=144), 144),
+        (dict(local=True, window_size_left=256, window_size_right=0), 128),
+        # The narrower tile_n is used only when it divides seqlen_k_per_split.
+        (dict(seqlen_k_per_split=144), 144),
+        (dict(seqlen_k_per_split=256), 128),
+    ],
+)
+def test_sm90_wider_v_tile_n_keeps_constraints(changes, tile_n):
+    d, dv = (128, 256) if "local" in changes else (96, 128)
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **changes))
+    assert config.tile_n == tile_n

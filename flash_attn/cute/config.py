@@ -275,7 +275,8 @@ def select_sm90_tile(
     The table is keyed on head_dim and tuned for head_dim_v == head_dim. A wider V
     (head_dim_v > head_dim) can make the tile too large: tile_m=192 runs out of registers
     for the O accumulator above head_dim_v 192, and fit_sm90_fwd_tile_to_smem shrinks a tile
-    that does not fit in shared memory.
+    that does not fit in shared memory. sm90_tile_n_for_wider_v narrows tile_n for dense
+    calls where the table's tile is slow.
     """
     use_tile_m_192 = head_dim_v <= 192 and (
         sparse_block_size_q is None or sparse_block_size_q % 192 == 0
@@ -304,6 +305,23 @@ def select_sm90_tile(
         tile = (128, tile_n, True, True)
     return tile
 
+
+def sm90_tile_n_for_wider_v(head_dim: int, head_dim_v: int, tile_n: int) -> int:
+    """Narrow select_sm90_tile's tile_n where a wider V makes it slow (dense calls).
+
+    Forward time on H100, BF16 and FP16, seqlen 512 / 2K / 8K at 32K tokens:
+
+    - head_dim 72-96, non-causal (192, 144) at head_dim_v 120-128: (192, 128) is 3.0-3.7x
+      faster (130-190 against 400-640 TFLOPS). At head_dim_v <= 112 and 136-144 the two
+      were within 5% (BF16, 8K).
+    - head_dim 104-128, (128, 128) at head_dim_v 248-256: (128, 96) is 1.0-1.6x faster,
+      causal and non-causal. At 232-240, (128, 112) is mixed (0.9-1.1x), so 128 stays.
+    """
+    if 64 < head_dim <= 96 and tile_n == 144 and 112 < head_dim_v <= 128:
+        return 128
+    if 96 < head_dim <= 128 and head_dim_v > 240:
+        return 96
+    return tile_n
 
 
 def fit_tile_to_block_sparsity(
@@ -893,6 +911,17 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.local,
                 inputs.sparse_q_block_size,
             )
+            # Sparse blocks and paged TMA fix tile_n, so only dense calls take the wider-V tile_n,
+            # and only when it still divides the KV split.
+            if (
+                inputs.sparse_kv_block_size is None
+                and inputs.page_size is None
+                and not inputs.local
+            ):
+                narrow_n = sm90_tile_n_for_wider_v(inputs.head_dim, inputs.head_dim_v, tile_n)
+                split = inputs.seqlen_k_per_split
+                if split is None or split % narrow_n == 0:
+                    tile_n = narrow_n
         case 12:
             tile_n = 64 if inputs.head_dim > 64 else 128
             # These tiles were tuned for equal-width heads.

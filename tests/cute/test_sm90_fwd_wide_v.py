@@ -54,6 +54,9 @@ def assert_close_to_reference(out, ref):
         (64, 192),
         # Main: ptxas out of registers (tile_m 192) and a launch failure (shared memory).
         (96, 256),
+        # The narrower wider-V tile_n: (192, 128) non-causal, (128, 96).
+        (96, 128),
+        (128, 256),
         (192, 256),
     ],
 )
