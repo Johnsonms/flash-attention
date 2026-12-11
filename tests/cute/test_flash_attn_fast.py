@@ -428,22 +428,24 @@ def test_flash_attn_sm100_hdim256_seqused_fwd(
         if not packed
         else None
     )
-    out_raw, lse = flash_attn_varlen_func(
-        q_unpad if packed else q_padded,
-        k_unpad if packed else k_padded,
-        v_unpad if packed else v_padded,
-        cu_seqlens_q=cu_seqlens_q if packed else None,
-        cu_seqlens_k=cu_seqlens_k if packed else None,
-        seqused_q=logical_lengths_q if use_seqused_q else None,
-        seqused_k=logical_lengths_k if use_seqused_k else None,
-        max_seqlen_q=seqlen,
-        max_seqlen_k=seqlen,
-        causal=causal,
-        window_size=window_size,
-        pack_gqa=False,
-        out=out_buffer,
-        return_lse=True,
-    )
+    # out= is inference-only: generate_qkv's tensors require grad.
+    with torch.no_grad():
+        out_raw, lse = flash_attn_varlen_func(
+            q_unpad if packed else q_padded,
+            k_unpad if packed else k_padded,
+            v_unpad if packed else v_padded,
+            cu_seqlens_q=cu_seqlens_q if packed else None,
+            cu_seqlens_k=cu_seqlens_k if packed else None,
+            seqused_q=logical_lengths_q if use_seqused_q else None,
+            seqused_k=logical_lengths_k if use_seqused_k else None,
+            max_seqlen_q=seqlen,
+            max_seqlen_k=seqlen,
+            causal=causal,
+            window_size=window_size,
+            pack_gqa=False,
+            out=out_buffer,
+            return_lse=True,
+        )
     if is_fake_mode():
         return
 
