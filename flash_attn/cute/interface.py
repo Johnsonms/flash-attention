@@ -1379,7 +1379,7 @@ def _flash_attn_fwd(
         has_aux_scalars=aux_scalars is not None,
         has_output_quant=output_quant_key is not None,
         mxfp8_path="pv" if pv_blockscaled else "qk" if qk_blockscaled else None,
-        pv_normalizer=PvNormalizer(pv_normalizer),
+        pv_normalizer=PvNormalizer(pv_normalizer) if qk_blockscaled else PvNormalizer.ROUNDED_P,
         mla=None if qv is None else dict(
             is_topk_gather=gather_kv_indices is not None,
             gather_bwd_recompute_p=gather_bwd_recompute_p,
@@ -2568,7 +2568,10 @@ def _flash_attn_fwd(
                     tensormap_workspace,
                 ])
                 if not use_swapab:
-                    call_args.extend(t.view(torch.uint8) if t is not None else None for t in sf_operands)
+                    call_args.extend(
+                        [t.view(torch.uint8) if t is not None else None for t in sf_operands]
+                        if qk_blockscaled else sf_operands
+                    )
                     call_args.append(v_bf16)
             elif arch // 10 in [8, 9, 12]:
                 call_args.extend([
