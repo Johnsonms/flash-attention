@@ -569,6 +569,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             window_size_left,
             window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
+            # With block sparsity the block lists decide the blocks: no bounds.
+            kv_bounds=None
+            if const_expr(self.use_block_sparsity)
+            else getattr(self.mask_mod, "__kv_bounds__", None),
+            aux_tensors=aux_data.tensors,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,
