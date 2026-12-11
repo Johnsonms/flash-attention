@@ -2335,6 +2335,20 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         if capacity == 9 and inputs.is_sm90_native_fp8 and not config.mma_pv_is_rs:
             raise ValueError("SM90 native FP8 requires mma_pv_is_rs=True")
+        # vLLM fork: native FP8 and head_dim 512 size their own shared memory (1-byte
+        # operands, a transposed V copy, one stage), which this 16-bit model does not cover.
+        if (
+            capacity == 9
+            and sm90_fwd_smem_model_applies(inputs)
+            and (smem_bytes := sm90_fwd_smem_bytes(config, inputs)) > SM90_SMEM_BYTES
+        ):
+            # Otherwise the launch fails with cudaErrorInvalidValue (CUDA_LAUNCH_INVALID_CONFIG).
+            raise ValueError(
+                f"SM90 forward tile {(config.tile_m, config.tile_n)} at head dims "
+                f"{(inputs.head_dim, inputs.head_dim_v)} needs {smem_bytes} bytes of shared "
+                f"memory (Q, two K/V stages{'' if config.mma_pv_is_rs else ', P'}); SM90 "
+                f"provides {SM90_SMEM_BYTES}"
+            )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         if capacity == 9:
             # SM90 implements SplitKV with a fixed split count.
@@ -3710,6 +3724,49 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 
 # Per-CTA dynamic shared memory on SM90.
 SM90_SMEM_BYTES = 227 * 1024
+
+
+def sm90_fwd_smem_model_applies(inputs: FwdHeuristicInputs) -> bool:
+    """Whether sm90_fwd_tile_smem_bytes models this forward: 16-bit operands, two stages.
+
+    vLLM fork: the native FP8 forward and head_dim 512 (two stages do not fit) are sized by
+    their own tile rules.
+    """
+    return not inputs.is_sm90_native_fp8 and max(inputs.head_dim, inputs.head_dim_v) <= 256
+
+
+def sm90_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage for a selected config."""
+    return sm90_fwd_tile_smem_bytes(
+        config.tile_m, config.tile_n, config.mma_pv_is_rs, inputs.head_dim, inputs.head_dim_v
+    )
+
+
+def sm90_fwd_tile_smem_bytes(
+    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
+
+    The interface builds the SM90 forward with num_stages=2 and Q_in_regs=False and 2-byte
+    elements; head dims are padded to a multiple of 16.
+    """
+    element_bytes = 2  # FP16 / BF16
+    num_stages = 2
+    tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
+    buffers = (  # (bytes, alignment)
+        (8 * 2, 8),  # Q mbarriers
+        (8 * 2 * num_stages, 8),  # K mbarriers
+        (8 * 2 * num_stages, 8),  # V mbarriers
+        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
+        (tile_m * tile_hdim * element_bytes, 1024),  # sQ
+        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
+        (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    )
+    total = 0
+    for size, align in buffers:
+        total = round_up(total, align) + size
+    # The struct rounds its size up to its 1024-byte alignment.
+    return round_up(total, 1024)
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:

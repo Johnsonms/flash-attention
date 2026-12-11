@@ -27,6 +27,8 @@ from flash_attn.cute.config import (
     sm100_fwd_smem_bytes,
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
+    SM90_SMEM_BYTES,
+    sm90_fwd_smem_bytes,
     validate_fwd_config,
 )
 
@@ -1248,3 +1250,26 @@ def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
     few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
     causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
     assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+# Boundaries measured on H100: these tiles launch, one step wider fails with
+# CUDA_LAUNCH_INVALID_CONFIG unless rejected here.
+@pytest.mark.parametrize(
+    ("d", "fits", "over", "over_bytes"),
+    [
+        (256, (128, 80), (128, 96), 263168),
+        (256, (128, 80), (128, 128), 328704),
+        (256, (64, 96), (64, 112), 263168),
+        (192, (128, 112), (128, 128), 246784),
+        (192, (64, 128), (64, 160), 271360),
+    ],
+)
+def test_sm90_fwd_rejects_tile_over_shared_memory(d, fits, over, over_bytes):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=d)
+    tm, tn = fits
+    config = select_fwd_config(inputs._replace(requested_tile_m=tm, requested_tile_n=tn))
+    assert (config.tile_m, config.tile_n) == fits
+    validate_fwd_config(config, inputs)
+    tm, tn = over
+    with pytest.raises(ValueError, match=f"needs {over_bytes} bytes of shared memory"):
+        select_fwd_config(inputs._replace(requested_tile_m=tm, requested_tile_n=tn))
