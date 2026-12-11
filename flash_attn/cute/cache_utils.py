@@ -212,7 +212,11 @@ class JITPersistentCache(JITCache):
             _warn_cache_unusable(e)
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
-        # Use __contains__ to try populating in-memory cache with persistent storage
+        # The steady state finds the key in memory with one hash of it. Otherwise use
+        # __contains__ to try populating in-memory cache with persistent storage.
+        fn = self.cache.get(key)
+        if fn is not None:
+            return fn
         self.__contains__(key)
         return JITCache.__getitem__(self, key)
 
