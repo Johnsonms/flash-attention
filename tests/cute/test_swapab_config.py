@@ -25,6 +25,8 @@ _DECODE = FwdHeuristicInputs(
 )
 # Varlen Q decode (cu_seqlens_q, host max_seqlen_q=1) over paged KV with used lengths.
 _VARLEN_PAGED = dict(has_cu_seqlens_q=True, total_q=3, has_seqused_k=True, page_size=128)
+# gpt-oss sliding-window decode: 64 query heads on 8 KV heads, causal local window.
+_SINK_WINDOW = dict(num_heads=64, num_heads_kv=8, causal=True, local=True, window_size_right=0)
 
 
 def decode(**changes) -> FwdHeuristicInputs:
@@ -51,6 +53,10 @@ def decode(**changes) -> FwdHeuristicInputs:
          "batch_size": 32, "total_q": 32, "max_seqlen_k": 1024},
         {"causal": True, "local": True, "window_size_left": 31, "window_size_right": 0,
          "has_score_mod": True, "has_mask_mod": True, "pack_gqa": True, "disable_2cta": True},
+        # gpt-oss decode: per-head sinks, sliding window, hd64, 128-token pages, varlen Q.
+        {**_VARLEN_PAGED, "has_learnable_sink": True},
+        {"has_learnable_sink": True, "head_dim": 64, "head_dim_v": 64, "num_heads": 64,
+         "num_heads_kv": 8, "local": True, "window_size_left": 1023, "window_size_right": 0},
     ],
 )
 def test_admitted_decode_selects_swapab(changes):
@@ -71,7 +77,6 @@ def test_admitted_decode_selects_swapab(changes):
 _UNSUPPORTED = [
     ({"has_cu_seqlens_k": True}, "cu_seqlens_k"),
     ({"has_seqused_q": True}, "seqused_q"),
-    ({"has_learnable_sink": True}, "learnable_sink"),
     ({"use_block_sparsity": True}, "block_sparse_tensors"),
     ({"has_aux_scalars": True}, "aux_scalars"),
     ({"has_caller_scheduler_metadata": True}, "scheduler_metadata"),
@@ -139,6 +144,19 @@ def test_explicit_swapab_config_for_unsupported_problem_raises(changes, match):
         # A large page table hides the real lengths: its capacity keeps SwapAB.
         ({"batch_size": 256, "total_q": 256, "max_seqlen_k": 512, "seqlen_k_capacity": 262144,
           "has_seqused_k": True, "page_size": 128}, True),
+        # A learnable_sink with a window of at most short_kv_max_tokens keys (gpt-oss SWA) keeps
+        # the standard kernel at any head dim, on SM100 and SM103; without a sink, main's choice
+        # (SwapAB).
+        *(({**_SINK_WINDOW, "device_arch": arch, "window_size_left": left, "head_dim": d,
+            "head_dim_v": d, "has_learnable_sink": sink}, not sink)
+          for arch in (100, 103) for left in (0, 127, 511) for d in (64, 128)
+          for sink in (False, True)),
+        *(({**_SINK_WINDOW, "device_arch": arch, "window_size_left": 512,
+            "has_learnable_sink": True}, True) for arch in (100, 103)),
+        # SM103 follows the same rule: SwapAB with and without a learnable_sink.
+        ({**_VARLEN_PAGED, "device_arch": 103, "has_learnable_sink": True}, True),
+        ({**_VARLEN_PAGED, "device_arch": 103}, True),
+        ({**_VARLEN_PAGED, "has_learnable_sink": True}, True),
     ],
 )
 def test_automatic_selection_skips_measured_swapab_losses(changes, use_swapab):

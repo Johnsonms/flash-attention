@@ -89,6 +89,7 @@ def check(
     mask=False,
     bias=None,
     poison=False,
+    sink=None,
     **kwargs,
 ):
     """Run the forward once and, outside fake mode, compare O/LSE with the oracle."""
@@ -109,6 +110,7 @@ def check(
         softcap=softcap,
         softmax_scale=softmax_scale,
         return_lse=True,
+        learnable_sink=sink,
         **kwargs,
     )
     if is_fake_mode():
@@ -130,6 +132,7 @@ def check(
         window=window,
         softcap=softcap,
         softmax_scale=softmax_scale,
+        learnable_sink=sink,
     )
     assert_decode_close(o, lse, ref)
     return o, lse
@@ -866,4 +869,58 @@ def test_per_sequence_splits_past_grid_limit():
     if is_fake_mode():
         return
     ref = decode_reference(q, k[:, :4096], v[:, :4096], seqused=used)
+    assert_decode_close(o, lse, ref)
+
+
+# ---------------------------------------------------------------------------------------------
+# learnable_sink: one natural-log logit per query head, no value vector. Split 0 owns it.
+
+
+def make_sink(num_heads, dtype=torch.bfloat16):
+    """Sinks around the score range; head 0 has none (-inf) and head 1's exceeds every score."""
+    g = torch.Generator(device="cuda").manual_seed(3)
+    sink = torch.empty(num_heads, device="cuda").uniform_(-3.0, 6.0, generator=g)
+    sink[0] = float("-inf")
+    sink[1] = 30.0
+    return sink.to(dtype)
+
+
+@pytest.mark.parametrize(
+    "dims,ratio,ns,dtype",
+    [
+        pytest.param((64, 64), 8, 1, torch.bfloat16, id="hd64-gqa8-ns1"),
+        pytest.param((128, 128), 6, 3, torch.float32, id="hd128-gqa6-ns3-fp32sink"),
+        pytest.param((64, 64), 8, 0, torch.bfloat16, id="hd64-gqa8-ns0"),
+    ],
+)
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink(dims, ratio, ns, dtype):
+    """O and LSE match the oracle. Entry 1 has no keys: O = 0 and LSE = sink (-inf without one)."""
+    q, k, v = decode_inputs(*dims, ratio=ratio, length=1500, batch=3)
+    used = torch.tensor([1500, 0, 513], device="cuda", dtype=torch.int32)
+    sink = make_sink(q.shape[2], dtype)
+    o, lse = check(q, k, v, ns=ns, used=used, sink=sink)
+    if is_fake_mode():
+        return
+    assert torch.count_nonzero(o[1]) == 0
+    torch.testing.assert_close(lse[1, :, 0], sink.float(), atol=1e-4, rtol=0)
+
+
+@cute.jit
+def keep_keys_from_1024(b, h, q_idx, kv_idx, seqlen_info, aux_tensors):
+    return kv_idx >= 1024
+
+
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_learnable_sink_split0_fully_masked():
+    """A mask_mod removes every key of split 0, which owns the sink; the later splits have keys."""
+    q, k, v = decode_inputs(64, 64, ratio=8, length=1500, batch=2)
+    sink = make_sink(q.shape[2])
+    sink[0] = -1.0
+    kwargs = dict(mask_mod=keep_keys_from_1024, num_splits=3, learnable_sink=sink)
+    o, lse, *_ = _flash_attn_fwd(q, k, v, return_lse=True, **kwargs)
+    if is_fake_mode():
+        return
+    keep = (torch.arange(k.shape[1], device="cuda") >= 1024).expand(q.shape[0], -1)
+    ref = decode_reference(q, k, v, keep=keep, learnable_sink=sink)
     assert_decode_close(o, lse, ref)
