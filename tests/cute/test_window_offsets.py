@@ -179,6 +179,8 @@ def test_window_ignored_with_mask_mod_forward_and_backward(window):
     gradients equal the call without a window. (3, -2) and (5, 5) fail on main, whose backward
     applies the window; (-2, -3) passes on main (no offsets there) and guards the offset rule:
     a backward that applied it would give all-zero gradients."""
+    if torch.cuda.get_device_capability()[0] == 12:
+        pytest.skip("no mask_mod backward on SM120")
     from mask_mod_definitions import cute_causal_mask
 
     torch.manual_seed(0)
@@ -229,14 +231,18 @@ def test_window_offsets_decode_split_kv(window, num_splits):
                out_ref, lse_ref)
 
 
+@pytest.mark.parametrize("num_splits", [1, 3])
 @pytest.mark.parametrize("window", [(7, -8), (-2, -3), (None, -3000), (40, -20)], ids=str)
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
-def test_window_offsets_split_kv_sink_backward(window):
-    """Decode with 3 KV splits and a learnable sink: O, LSE, dQ, dK, dV and dSink per sequence
-    against an FP64 reference. (7, -8), (-2, -3) and the clamp bound right = -max_seqlen_k are
-    empty for every row, so all the mass goes to the sink: O = 0, LSE = sink, zero gradients."""
-    if torch.cuda.get_device_capability()[0] in (9, 12):
-        pytest.skip("no SplitKV forward on SM90 / SM120")
+def test_window_offsets_sink_backward(window, num_splits):
+    """Decode with a learnable sink, unsplit and with 3 KV splits: per sequence, O, dQ, dK, dV and
+    dSink against an FP64 reference and LSE against the FP32 one. (7, -8), (-2, -3) and
+    (None, -3000) (right = -longest K) are empty for every sequence, so all the mass goes to the
+    sink: O = 0, LSE = sink, zero gradients."""
+    if torch.cuda.get_device_capability()[0] == 12:
+        pytest.skip("no learnable sink backward on SM120")
+    if num_splits > 1 and torch.cuda.get_device_capability()[0] == 9:
+        pytest.skip("no SplitKV forward on SM90")
     torch.manual_seed(0)
     lens_k, hq, hkv, d = [3000, 1, 1500, 257], 8, 2, 64
     b = len(lens_k)
@@ -249,7 +255,7 @@ def test_window_offsets_split_kv_sink_backward(window):
     sink = torch.randn(hq, device="cuda", dtype=torch.float32)
     q, k, v, sink = (t.requires_grad_(True) for t in (q, k, v, sink))
     out, lse = flash_attn_varlen_func(q, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=1,
-                                      max_seqlen_k=max(lens_k), window_size=window, num_splits=3,
+                                      max_seqlen_k=max(lens_k), window_size=window, num_splits=num_splits,
                                       learnable_sink=sink, return_lse=True)
     out.backward(g)
     if is_fake_mode():
