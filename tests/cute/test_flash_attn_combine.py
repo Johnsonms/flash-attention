@@ -136,6 +136,44 @@ def test_hd512_combine_config_never_standard_below_kb128():
                 )
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 9, reason="SM90 head_dim 512 split-group combine"
+)
+@pytest.mark.parametrize("seqlen_q", [1, 4])
+@maybe_fake_tensor_mode(USE_FAKE_TENSOR)
+def test_hd512_split_group_combine_runs(monkeypatch, seqlen_q):
+    """The head_dim 512 decode / verify combine at 33 splits takes the split-group geometry
+    (k_block_size < 128) and matches the reference. No other test launches that geometry."""
+    picked = []
+    config = interface._hd512_combine_config
+
+    def spy(*args, **kwargs):
+        picked.append(config(*args, **kwargs))
+        return picked[-1]
+
+    monkeypatch.setattr(interface, "_hd512_combine_config", spy)
+    torch.manual_seed(0)
+    num_splits, batch, nheads, d = 33, 2, 8, 512
+    rows = batch * seqlen_q
+    out_partial = torch.randn(num_splits, rows, nheads, d, device="cuda", dtype=torch.float32)
+    # The forward writes the LSE partials seqlen-contiguous: (splits, heads, rows) transposed.
+    lse_partial = torch.randn(
+        num_splits, nheads, rows, device="cuda", dtype=torch.float32
+    ).transpose(-1, -2)
+    out = torch.empty(rows, nheads, d, device="cuda", dtype=torch.bfloat16)
+    lse = torch.empty(rows, nheads, device="cuda", dtype=torch.float32)
+    cu_seqlens = torch.arange(0, rows + 1, seqlen_q, device="cuda", dtype=torch.int32)
+    _flash_attn_fwd_combine(
+        out_partial, lse_partial, out, lse, cu_seqlens=cu_seqlens,
+        hd512_combine=True, max_seqlen_q=seqlen_q,
+    )
+    assert picked and picked[-1][1] > 0, f"split-group geometry not selected: {picked}"
+    if is_fake_mode():
+        return
+    out_ref, lse_ref = attention_combine_ref(out_partial, lse_partial)
+    check_combine_results(out, lse, out_ref, lse_ref, torch.bfloat16)
+
+
 def test_flash_attn_combine_batch_idx_keyword_compatibility(monkeypatch):
     captured_batch_indices = []
 
