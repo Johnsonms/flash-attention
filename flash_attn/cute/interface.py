@@ -4771,7 +4771,9 @@ def _check_out_overlap(out, inputs):
             raise ValueError(f"out must not overlap any input, but it overlaps {name}")
 
 
-def _validate_public_out(out, q, k, v, qv, scales, grad_inputs, other_inputs=()):
+def _validate_public_out(
+    out, q, k, v, qv, scales, grad_inputs, other_inputs=(), output_scale=None
+):
     """Check a caller's out= buffer at the public entry point. Raises TypeError / ValueError /
     RuntimeError that name the problem (not asserts, which python -O strips)."""
     if out is None:
@@ -4802,6 +4804,9 @@ def _validate_public_out(out, q, k, v, qv, scales, grad_inputs, other_inputs=())
         raise ValueError(f"out has shape {tuple(out.shape)}, expected {expected_shape}")
     is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     expected_dtype = torch.bfloat16 if is_fp8 or isinstance(scales, BlockScales) else q_eff.dtype
+    if output_scale is not None:
+        # vLLM fork: output_scale selects the fused FP8 (e4m3fn) output, so out is FP8 on purpose.
+        expected_dtype = torch.float8_e4m3fn
     if out.dtype != expected_dtype:
         raise ValueError(f"out has dtype {out.dtype}, expected {expected_dtype}")
     if out.device != q_eff.device:
@@ -4943,6 +4948,7 @@ def flash_attn_func(
     _validate_public_out(
         out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink),
         (gather_kv_indices, aux_tensors, block_sparse_tensors, block_sparse_tensors_bwd),
+        output_scale=output_scale,
     )
     if (
         gather_bwd_token_chunk is not None
@@ -5160,6 +5166,7 @@ def flash_attn_varlen_func(
         out, q, k, v, qv, scales, (q, k, v, qv, learnable_sink),
         (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, gather_kv_indices, page_table,
          block_sparse_tensors, aux_tensors, scheduler_metadata),
+        output_scale=output_scale,
     )
     return FlashAttnVarlenFunc.apply(
         q,
