@@ -43,3 +43,112 @@ def test_tmem_cross_role_handoff(seqlen_q):
     assert lse_error.max() <= head_dim * torch.finfo(torch.float32).eps * (
         1 + scores.abs().max()
     )
+
+
+# The PTX spellings of a CTA barrier on ID {id}: bar.sync / bar.arrive / bar.red are the
+# aligned forms; barrier[.cta].sync / .arrive are unaligned unless they carry .aligned.
+_ALIGNED_BARRIER = (
+    r"\b(?:bar\.(?:sync|arrive|red)|barrier(?:\.cta)?\.(?:sync|arrive|red)[.\w]*\.aligned)"
+    r"[.\w]*\s+{id}\s*,"
+)
+_UNALIGNED_BARRIER = (
+    r"\bbarrier(?:\.cta)?\.(?:sync|arrive)(?![.\w]*\.aligned)\s+{id}\s*,"
+)
+
+
+@pytest.mark.parametrize(
+    "num_heads, recompute_p, kernels",
+    [
+        (None, False, {"FlashAttentionBackwardSm100": 4}),
+        (
+            128,
+            True,
+            {
+                "FlashAttentionSparseMLABackwardSm100": 4,
+                "dQdQvGemmKernel": 2,
+                "dKGemmKernel": 2,
+            },
+        ),
+        (
+            64,
+            False,
+            {
+                "FlashAttentionSparseMLABackwardSm100": 4,
+                "dQdQvGemmKernelH64": 2,
+                "dKGemmKernel": 2,
+            },
+        ),
+    ],
+    ids=["dense", "sparse_mla", "sparse_mla_h64"],
+)
+def test_tmem_bwd_handoff_unaligned(
+    num_heads, recompute_p, kernels, monkeypatch, tmp_path
+):
+    """The backward kernels also hand the TMEM pointer across warp-role branches, so every wait
+    and arrival on their TMEM pointer barrier must be unaligned. Without compute-sanitizer an
+    aligned one still gives the right output, so this reads each kernel's PTX: no aligned
+    barrier on that ID, and the unaligned waits and arrivals are there (`kernels` maps a kernel
+    class to how many: the dense and sparse-MLA main kernels wait in three roles and hand the
+    pointer back before the free, the sparse-MLA GEMM kernels only wait, in two roles)."""
+    import re
+
+    import flash_attn.cute.interface as fa_interface
+    from flash_attn.cute.named_barrier import (
+        NamedBarrierBwdSm100,
+        NamedBarrierBwdSm100_MLA2CTA,
+    )
+
+    # Compile the backward kernels afresh (not from the in-memory or disk cache), keeping the PTX.
+    for cached in (
+        "_flash_attn_bwd",
+        "_flash_attn_bwd_sparse_mla",
+        "_sparse_mla_dq_dqv",
+        "_sparse_mla_dk",
+    ):
+        monkeypatch.setattr(getattr(fa_interface, cached), "compile_cache", {})
+    compiled, compile_ = {}, fa_interface.cute.compile
+
+    def compile_keep_ptx(kernel, *args, options="", **kwargs):
+        options = f"{options} --keep-ptx --dump-dir {tmp_path}"
+        compiled[kernel] = compile_(kernel, *args, options=options, **kwargs)
+        return compiled[kernel]
+
+    monkeypatch.setattr(fa_interface.cute, "compile", compile_keep_ptx)
+    torch.manual_seed(0)
+    seqlen, kw = 256, dict(device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    if num_heads is None:
+        inputs = [torch.randn(1, seqlen, 4, 128, **kw) for _ in range(3)]
+        out = flash_attn_func(*inputs)
+    else:
+        q = torch.randn(1, seqlen, num_heads, 64, **kw)
+        k = torch.randn(1, seqlen, 1, 64, **kw)
+        v = torch.randn(1, seqlen, 1, 512, **kw)
+        qv = torch.randn(1, seqlen, num_heads, 512, **kw)
+        indices = torch.rand(1, seqlen, seqlen, device="cuda").topk(128).indices.int()
+        inputs = [q, k, v, qv]
+        out = flash_attn_func(
+            q, k, v, qv=qv, gather_kv_indices=indices, pack_gqa=True,
+            gather_bwd_recompute_p=recompute_p,
+        )  # fmt: skip
+    out = out[0] if isinstance(out, tuple) else out
+    grads = torch.autograd.grad(out.float().sum(), inputs)
+    assert all(torch.isfinite(grad).all() for grad in grads)
+    barrier_ids = {
+        "FlashAttentionBackwardSm100": int(NamedBarrierBwdSm100.TmemPtr),
+        "FlashAttentionSparseMLABackwardSm100": int(
+            NamedBarrierBwdSm100_MLA2CTA.TmemPtr
+        ),
+    }
+    ptx = {
+        type(kernel).__name__: (kernel, fn.__ptx__) for kernel, fn in compiled.items()
+    }
+    assert kernels.keys() <= ptx.keys(), sorted(ptx)
+    for name, num_unaligned in kernels.items():
+        kernel, kernel_ptx = ptx[name]
+        barrier_id = barrier_ids.get(name) or kernel.tmem_alloc_sync_bar_id
+        aligned = re.findall(_ALIGNED_BARRIER.format(id=barrier_id), kernel_ptx)
+        unaligned = re.findall(_UNALIGNED_BARRIER.format(id=barrier_id), kernel_ptx)
+        assert not aligned, (
+            f"{name}: aligned barriers on ID {barrier_id}: {sorted(set(aligned))}"
+        )
+        assert len(unaligned) >= num_unaligned, (name, unaligned)
