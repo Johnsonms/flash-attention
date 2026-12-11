@@ -17,7 +17,7 @@ from cutlass._mlir.dialects import nvvm, llvm
 from cutlass.cute.runtime import from_dlpack
 
 
-_MIXER_ATTRS = ("__vec_size__",)
+_MIXER_ATTRS = ("__vec_size__", "__kv_bounds__")
 
 
 class AuxData(NamedTuple):
@@ -212,7 +212,13 @@ def hash_callable(
     hasher = hashlib.sha256(base_hash.encode())
 
     for attr, val in zip(mixer_attrs, mixer_values):
-        hasher.update(f"{attr}={val!r}".encode())
+        if attr == "__kv_bounds__":
+            if val is None:
+                continue  # a mask without bounds keeps the key it had before the attribute existed
+            key = hash_callable(val, set_cute_hash=set_cute_hash)
+        else:
+            key = repr(val)
+        hasher.update(f"{attr}={key}".encode())
 
     return hasher.hexdigest()
 
