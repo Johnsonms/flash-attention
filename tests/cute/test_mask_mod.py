@@ -772,6 +772,14 @@ def test_single_doc_bwd_minimal():
     assert dv_err < 0.05, f"dV error too large: {dv_err:.2e}"
 
 
+def _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n):
+    """On H100 the SM90 forward cannot launch these tiles at hdim 256: (128, 128), (128, 112)
+    and (64, 128) need 289 to 321 KiB of shared memory with Q and two K/V stages, SM90 has
+    227 KiB, and the config check now rejects them."""
+    if COMPUTE_CAPABILITY == 9 and headdim == 256:
+        pytest.skip(f"tile {(tile_m, tile_n)} exceeds SM90 shared memory at hdim 256")
+
+
 @pytest.mark.parametrize("seqlen_q,seqlen_k", SEQLEN_PAIRS_COMPREHENSIVE)
 @pytest.mark.parametrize("nheads", [16])
 @pytest.mark.parametrize("kv_mode", ["mha", "gqa", "mqa"])
@@ -794,6 +802,7 @@ def test_static_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+    _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n)
 
     _run_mask_test(
         seqlen_q=seqlen_q,
@@ -846,6 +855,7 @@ def test_parameterized_masks(
     """
     if COMPUTE_CAPABILITY == 10 and (tile_m, tile_n) != (128, 128):
         pytest.skip("TODO: Non-128x128 tiles currently not supported on SM 10.0. due to TMEM")
+    _skip_unsupported_sm90_fwd_tile(headdim, tile_m, tile_n)
 
     _run_mask_test(
         seqlen_q=seqlen_q,
