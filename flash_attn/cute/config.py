@@ -8,6 +8,7 @@ not normalized. Selection must not read tensor contents, synchronize CUDA, or
 allocate device memory.
 """
 
+import enum
 import math
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -69,6 +70,8 @@ class FwdConfig:
     has_tile_count_semaphore without the flag. See routes_dynamic_varlen.
     lpt_global orders a 1CTA unsplit dense CLC launch longest-first over the whole problem
     instead of per L2 section; see NOTE [global LPT].
+    split_p_k64, sm_stats_mbarrier, and sm_stats_early are the sm_107 native MXFP8 PV schedule
+    (see Sm107PvTuning); every other forward carries False.
     """
 
     device_capacity: int
@@ -94,10 +97,20 @@ class FwdConfig:
     use_swapab: bool = False
     use_dynamic_varlen: bool = False
     lpt_global: bool = False
+    split_p_k64: bool = False
+    sm_stats_mbarrier: bool = False
+    sm_stats_early: bool = False
 
     @property
     def supports_sparse_kv_subtiles(self) -> bool:
         return self.device_capacity in (8, 10, 11, 12)
+
+
+class PvNormalizer(enum.Enum):
+    """The sum that normalizes native MXFP8 PV's O (BlockScales.pv_normalizer)."""
+
+    ROUNDED_P = "rounded_p"  # the sum of the rounded P consumed by PV
+    FP32 = "fp32"  # the FP32 exponential sum before rounding P
 
 
 class FwdHeuristicInputs(NamedTuple):
@@ -160,6 +173,8 @@ class FwdHeuristicInputs(NamedTuple):
     has_output_quant: bool = False
     # MXFP8: "qk" scales E4M3 Q/K with BF16 V; "pv" also scales E4M3 V; None disables it.
     mxfp8_path: str | None = None
+    # Native PV's normalizer; FP32 requires mxfp8_path == "pv".
+    pv_normalizer: PvNormalizer = PvNormalizer.ROUNDED_P
 
     @property
     def device_capacity(self) -> int:
@@ -262,33 +277,58 @@ def select_sm90_tile(
 
     When sparse_block_size_q is set, tile_m must divide it. For head_dim <= 96 the
     optimal tile_m=192 is used when compatible, otherwise we fall back to 128.
+
+    The table is keyed on head_dim and tuned for head_dim_v == head_dim. A wider V
+    (head_dim_v > head_dim) can make the tile too large: tile_m=192 runs out of registers
+    for the O accumulator above head_dim_v 192, and fit_sm90_fwd_tile_to_smem shrinks a tile
+    that does not fit in shared memory. sm90_tile_n_for_wider_v narrows tile_n for dense
+    calls where the table's tile is slow.
     """
+    use_tile_m_192 = head_dim_v <= 192 and (
+        sparse_block_size_q is None or sparse_block_size_q % 192 == 0
+    )
     if head_dim <= 64:
         # C++: 192×192 non-causal, 192×128 causal/local.
         # Python: 192×128 RS+OL is consistently best across seqlens.
-        if sparse_block_size_q is not None and sparse_block_size_q % 192 != 0:
-            return 128, 128, True, True
-        return 192, 128, True, True
+        tile = (192, 128, True, True) if use_tile_m_192 else (128, 128, True, True)
     elif head_dim <= 96:
         # C++: 192×144 noRS+OL for all cases.
         # Python: RS is catastrophic with 192× tiles (~300 vs ~600 TFLOPS).
         # noRS+OL is always required. Causal: 192×128 slightly better short seqlen.
-        if sparse_block_size_q is not None and sparse_block_size_q % 192 != 0:
-            return 128, 128, False, True
-        if is_causal or is_local:
-            return 192, 128, False, True
+        if not use_tile_m_192:
+            tile = (128, 128, False, True)
+        elif is_causal or is_local:
+            tile = (192, 128, False, True)
         else:
-            return 192, 144, False, True
+            tile = (192, 144, False, True)
     elif head_dim <= 128:
-        return 128, 128, True, True
+        tile = (128, 128, True, True)
     elif head_dim <= 192:
         tile_n = 96 if is_local else (128 if head_dim_v <= 128 else 112)
-        return 128, tile_n, True, True
+        tile = (128, tile_n, True, True)
     elif head_dim <= 256:
         tile_n = 64 if is_local else 80
-        return 128, tile_n, True, True
+        tile = (128, tile_n, True, True)
     else:  # hdim 512
-        return 64, 64, False, True
+        tile = (64, 64, False, True)
+    return tile
+
+
+def sm90_tile_n_for_wider_v(head_dim: int, head_dim_v: int, tile_n: int) -> int:
+    """Narrow select_sm90_tile's tile_n where a wider V makes it slow (dense calls).
+
+    Timed on H100 for representative cells of each range, BF16:
+
+    - head_dim 72-96, non-causal (192, 144): about 185 TFLOPS at head_dim_v 120-128, against
+      about 610 for (192, 128). At head_dim_v <= 112 and at 136-144 the two are within 5%.
+    - head_dim 104-128, (128, 128) RS: (128, 96) is 28-35% faster at head_dim_v 248-256 and
+      (128, 112) 2-6% faster at 232-240; at 224, 128 stays best.
+    """
+    if 64 < head_dim <= 96 and tile_n == 144 and 112 < head_dim_v <= 128:
+        return 128
+    if 96 < head_dim <= 128 and head_dim_v > 224:
+        return 112 if head_dim_v <= 240 else 96
+    return tile_n
 
 
 def fit_tile_to_block_sparsity(
@@ -349,6 +389,71 @@ def fits_two_ctas_sm90_native_fp8(tile_m: int, tile_n: int, head_dim: int, head_
     )
     budget = smem_per_sm // 2 - reserved_per_cta - 1024
     return tile_m == 64 and head_dim_v <= 128 and smem_bytes <= budget
+
+
+def fit_sm90_fwd_tile_to_smem(
+    inputs: FwdHeuristicInputs, tile_m: int, tile_n: int, mma_pv_is_rs: bool
+) -> tuple[int, int]:
+    """Shrink a default SM90 forward tile that does not fit in shared memory.
+
+    Only wider V (head_dim_v > head_dim) needs this; a tile that fits is returned unchanged.
+    Not called when a tile is requested: requested tiles are validated on their own.
+
+    - Block sparsity: SM90 maps one sparse KV block to one tile, so tile_n stays fixed and only
+      a smaller tile_m dividing the sparse Q block is tried. Varlen block sparsity needs the
+      sparse Q block to equal tile_m (q_stage 1), so tile_m stays fixed too.
+    - Paged KV that had the TMA path (tile_n == page_size) keeps tile_n and tries a smaller
+      tile_m first; irregular head dims need TMA.
+    - Otherwise the largest fitting tile (then the larger tile_m) with tile_n dividing
+      seqlen_k_per_split is chosen.
+
+    Raises ValueError when the default search finds no fitting tile.
+    """
+    head_dim, head_dim_v = inputs.head_dim, inputs.head_dim_v
+
+    def fits(m: int, n: int) -> bool:
+        return sm90_fwd_tile_smem_bytes(m, n, mma_pv_is_rs, head_dim, head_dim_v) <= SM90_SMEM_BYTES
+
+    if fits(tile_m, tile_n):
+        return tile_m, tile_n
+    sparse_q, sparse_kv = inputs.sparse_q_block_size, inputs.sparse_kv_block_size
+    block_sparse = sparse_kv is not None
+    if block_sparse and inputs.has_cu_seqlens_q:
+        tile_ms = [tile_m]
+    else:
+        tile_ms = [
+            m for m in (192, 128, 64) if m <= tile_m and (sparse_q is None or sparse_q % m == 0)
+        ]
+    paged_tma = inputs.page_size is not None and inputs.page_size == tile_n
+    if block_sparse or paged_tma:
+        for m in tile_ms:
+            if fits(m, tile_n):
+                return m, tile_n
+        if block_sparse:
+            raise ValueError(
+                f"No SM90 forward tile with tile_n = sparse KV block = {tile_n} and tile_m in "
+                f"{tile_ms} fits shared memory at head dims {(head_dim, head_dim_v)}"
+            )
+        if head_dim % 16 != 0 or head_dim_v % 16 != 0:
+            raise ValueError(
+                f"No SM90 forward tile with tile_n = page_size = {tile_n} fits shared memory at "
+                f"head dims {(head_dim, head_dim_v)}, and paged KV without TMA requires head "
+                "dimensions divisible by 16"
+            )
+    split = inputs.seqlen_k_per_split
+    candidates = [
+        (m, n)
+        for m in tile_ms
+        for n in range(tile_n, 0, -16)
+        if (split is None or split % n == 0) and fits(m, n)
+    ]
+    if candidates:
+        # Largest tile, then the larger tile_m.
+        return max(candidates, key=lambda mn: (mn[0] * mn[1], mn[0]))
+    raise ValueError(
+        f"No SM90 forward tile fits shared memory at head dims {(head_dim, head_dim_v)} with "
+        f"page size {inputs.page_size} and seqlen_k_per_split {split}"
+    )
 
 
 # === SM100 TUNING KNOBS (agent-editable) ===
@@ -451,6 +556,72 @@ SM100_FP8_SMALL_HDIM_REGISTERS = {
     False: Sm100Registers(softmax=168, correction=96, other=80),
     True: Sm100Registers(softmax=152, correction=96, other=112),
 }
+
+
+class PvFp32Tuning(NamedTuple):
+    """sm_100/sm_103 scheduling for native MXFP8 PV with the "fp32" normalizer."""
+
+    registers: Sm100Registers | None = None  # None: native-PV split
+    ex2_emu_freq: int = 0
+
+
+# Keyed by arch, then (head_dim_padded, is_causal); missing keys keep the defaults. sm_107 is tuned
+# in SM107_MXFP8_PV_TUNING. select_ex2_emu reads ex2_emu_freq.
+MXFP8_PV_FP32_TUNING = {
+    # Only the FP32 normalizer may emulate exp2 (see select_ex2_emu). The hd128 register splits are
+    # the spill-free ones.
+    "sm_100": {
+        (128, False): PvFp32Tuning(Sm100Registers(176, 64, 96), ex2_emu_freq=8),
+        (128, True): PvFp32Tuning(Sm100Registers(192, 64, 64), ex2_emu_freq=8),
+        (64, False): PvFp32Tuning(ex2_emu_freq=8),
+        (64, True): PvFp32Tuning(ex2_emu_freq=8),
+    },
+    # The "rounded_p" registers are already the best choice.
+    "sm_103": {},
+}
+
+
+class Sm107PvTuning(NamedTuple):
+    """Default sm_107 native-PV register, schedule, and shared-memory choices.
+
+    These choices preserve the arithmetic; missing tuning rows use the field defaults.
+    """
+
+    # None keeps the generic FP8 split.
+    registers: Sm100Registers | None = None
+    # Split P arrival at the K=64 instruction boundary: PV issues its first MMA on the first 64
+    # keys of P while the softmax warps still store the rest.
+    split_p: bool = False
+    # Signal the softmax -> correction stats with the pipeline_sm_stats mbarrier instead of the
+    # per-warp named barriers.
+    stats_mbarrier: bool = False
+    # Keep P's exponentials dependent on acc_scale so its computation cannot trail them,
+    # allowing earlier publication to the correction warps.
+    early_stats: bool = False
+    # Budget for Q/O, fixed scale storage, and the K/V ring; None uses the generic budget.
+    # Causal native PV sizes K/V slots for BF16 V on diagonal blocks.
+    smem_budget_kib: int | None = None
+
+
+# Keyed by (pv_normalizer, head_dim_padded, is_causal); missing keys use the defaults.
+# "rounded_p" has no softmax-side quantized row sum (pv_ones_acc_sum), hence its own spill-free
+# register splits.
+SM107_MXFP8_PV_TUNING = {
+    (PvNormalizer.ROUNDED_P, 128, False): Sm107PvTuning(
+        Sm100Registers(192, 80, 48), stats_mbarrier=True, early_stats=True
+    ),
+    (PvNormalizer.ROUNDED_P, 128, True): Sm107PvTuning(
+        Sm100Registers(184, 80, 64), stats_mbarrier=True, early_stats=True, smem_budget_kib=288
+    ),
+    (PvNormalizer.ROUNDED_P, 64, False): Sm107PvTuning(Sm100Registers(176, 96, 64)),
+    (PvNormalizer.ROUNDED_P, 64, True): Sm107PvTuning(Sm100Registers(184, 72, 72)),
+    (PvNormalizer.FP32, 128, False): Sm107PvTuning(Sm100Registers(168, 96, 80), split_p=True),
+    (PvNormalizer.FP32, 128, True): Sm107PvTuning(
+        split_p=True, stats_mbarrier=True, early_stats=True, smem_budget_kib=288
+    ),
+    (PvNormalizer.FP32, 64, False): Sm107PvTuning(Sm100Registers(168, 96, 80), stats_mbarrier=True),
+    (PvNormalizer.FP32, 64, True): Sm107PvTuning(Sm100Registers(192, 64, 64), stats_mbarrier=True),
+}
 # NOTE [softmax stats release order]
 # The SM100 correction warpgroup frees softmax stage s's pipeline_sm_stats slot in either order:
 # - Same-stage (default): right after reading scale[s].
@@ -496,6 +667,9 @@ _SM_STATS_CROSS_STAGE = {
     ("fp8", 96, True, False): ("sm_100",),
     ("mxfp8_qk", 64, True, False): ("sm_103", "sm_107"),
     ("mxfp8_pv", 64, True, False): ("sm_100",),
+    ("mxfp8_pv_fp32", 64, False, False): ("sm_103", "sm_107"),
+    ("mxfp8_pv_fp32", 64, True, False): ("sm_107",),
+    ("mxfp8_pv_fp32", 128, False, False): ("sm_100", "sm_107"),
 }
 # === END SM100 TUNING KNOBS ===
 
@@ -518,7 +692,10 @@ def sm100_arch_family(device_arch: int) -> str:
 
 
 def tuning_path(inputs: FwdHeuristicInputs) -> str:
-    """Tuning-table path: the MXFP8 path, else the dtype."""
+    """Tuning-table path: the MXFP8 path, else the dtype. Native PV with the FP32 normalizer has
+    its own rows, "mxfp8_pv_fp32"."""
+    if inputs.pv_normalizer is PvNormalizer.FP32:
+        return "mxfp8_pv_fp32"
     if inputs.mxfp8_path is not None:
         return f"mxfp8_{inputs.mxfp8_path}"
     dtype = inputs.dtype
@@ -539,15 +716,46 @@ def select_sm_stats_cross_stage(inputs: FwdHeuristicInputs, *, use_s_ping_pong: 
     return sm100_arch_family(inputs.device_arch) in _SM_STATS_CROSS_STAGE.get(key, ())
 
 
-def select_mxfp8_pv_registers(inputs: FwdHeuristicInputs) -> Sm100Registers | None:
+def mxfp8_pv_fp32_tuning(inputs: FwdHeuristicInputs) -> PvFp32Tuning:
+    """The MXFP8_PV_FP32_TUNING row of a "fp32" native-PV call; defaults otherwise."""
+    if inputs.pv_normalizer is not PvNormalizer.FP32:
+        return PvFp32Tuning()
+    family = sm100_arch_family(inputs.device_arch)
+    key = (inputs.head_dim_padded, inputs.causal)
+    return MXFP8_PV_FP32_TUNING.get(family, {}).get(key, PvFp32Tuning())
+
+
+def sm107_pv_tuning(inputs: FwdHeuristicInputs) -> Sm107PvTuning:
+    """The SM107_MXFP8_PV_TUNING row of sm_107 native PV; defaults (no row) elsewhere."""
+    if sm100_arch_family(inputs.device_arch) != "sm_107" or not sm100_native_pv(inputs):
+        return Sm107PvTuning()
+    return SM107_MXFP8_PV_TUNING.get(
+        (inputs.pv_normalizer, inputs.head_dim_padded, inputs.causal), Sm107PvTuning()
+    )
+
+
+def select_sm107_pv_schedule(inputs: FwdHeuristicInputs) -> dict[str, bool]:
+    """FwdConfig's sm_107 native PV schedule fields, all False elsewhere."""
+    tuning = sm107_pv_tuning(inputs)
+    return dict(
+        split_p_k64=tuning.split_p,
+        sm_stats_mbarrier=tuning.stats_mbarrier,
+        sm_stats_early=tuning.early_stats,
+    )
+
+
+def select_mxfp8_pv_registers(inputs: FwdHeuristicInputs, *, q_stage: int) -> Sm100Registers | None:
     """Native MXFP8 PV register split; None keeps the FP8 split."""
     family = sm100_arch_family(inputs.device_arch)
     if family == "sm_107":
-        # Dedicated scale columns: fewer softmax registers relieve register pressure in the
-        # correction and MMA/load warps at non-causal hd64.
-        if inputs.head_dim_padded < 96 and not inputs.causal:
-            return Sm100Registers(160, 96, 96)
-        return None
+        return sm107_pv_tuning(inputs).registers
+    if fp32_registers := mxfp8_pv_fp32_tuning(inputs).registers:
+        return fp32_registers
+    rounded_p = inputs.pv_normalizer is PvNormalizer.ROUNDED_P
+    if rounded_p and q_stage == 2 and inputs.head_dim_padded >= 96:
+        # The ones MMA (pv_ones_step_sum) adds register pressure outside the softmax warps: hd128
+        # splits with the fewest spills under the extra MMA-warp pressure.
+        return Sm100Registers(176, 80, 80) if inputs.causal else Sm100Registers(176, 64, 96)
     # The MMA warp also issues the PV scale copies and the split-P wait. It spills with the
     # 48 registers of the hd128 default, and on sm_103 the persistent non-causal loop
     # needs 80 (causal uses a single-tile scheduler, or CLC with its own split).
@@ -572,7 +780,9 @@ def select_sm100_registers(
         sm100_is_sm103_family(inputs.device_arch),
     )
     is_fp8 = has_fp8_pv(inputs)
-    if inputs.mxfp8_path == "pv" and (pv_registers := select_mxfp8_pv_registers(inputs)):
+    if sm100_native_pv(inputs) and (
+        pv_registers := select_mxfp8_pv_registers(inputs, q_stage=q_stage)
+    ):
         return pv_registers
     if head_dim_padded < 96:
         small = SM100_FP8_SMALL_HDIM_REGISTERS if is_fp8 else SM100_SMALL_HDIM_REGISTERS
@@ -607,10 +817,6 @@ def select_ex2_emu(inputs: FwdHeuristicInputs, *, use_2cta_instrs: bool) -> tupl
     """
     if inputs.device_capacity not in (10, 11):
         return 0, 0
-    if inputs.mxfp8_path == "pv":
-        # Keep MUFU.EX2: polynomial exp2 can cross E4M3 rounding boundaries,
-        # changing the quantized P consumed by native PV.
-        return 0, 0
     head_dim_padded = inputs.head_dim_padded
     is_sm103 = sm100_is_sm103_family(inputs.device_arch)
     key = (use_2cta_instrs, inputs.causal, head_dim_padded, is_sm103)
@@ -619,6 +825,11 @@ def select_ex2_emu(inputs: FwdHeuristicInputs, *, use_2cta_instrs: bool) -> tupl
     if "ex2_emu_freq" in fp8_tune:
         tune = {**tune, **fp8_tune}
     start_frg = tune.get("ex2_emu_start_frg", 1)
+    if sm100_native_pv(inputs):
+        # "rounded_p" keeps MUFU.EX2: polynomial exp2 can cross E4M3 rounding boundaries.
+        # "fp32" permits emulation according to its tuning row.
+        freq = mxfp8_pv_fp32_tuning(inputs).ex2_emu_freq
+        return (freq, start_frg) if freq else (0, 0)
     if "ex2_emu_freq" in tune:
         enabled = tune["ex2_emu_freq"] > 0
     else:
@@ -785,6 +996,17 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.local,
                 inputs.sparse_q_block_size,
             )
+            # Sparse blocks and paged TMA fix tile_n, so only dense calls take the wider-V tile_n,
+            # and only when it still divides the KV split.
+            if (
+                inputs.sparse_kv_block_size is None
+                and inputs.page_size is None
+                and not inputs.local
+            ):
+                narrow_n = sm90_tile_n_for_wider_v(inputs.head_dim, inputs.head_dim_v, tile_n)
+                split = inputs.seqlen_k_per_split
+                if split is None or split % narrow_n == 0:
+                    tile_n = narrow_n
         case 12:
             tile_n = 64 if inputs.head_dim > 64 else 128
             # These tiles were tuned for equal-width heads.
@@ -807,6 +1029,14 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
         tile_m, tile_n = fit_tile_to_block_sparsity(
             tile_m, tile_n, inputs.sparse_q_block_size, inputs.sparse_kv_block_size
         )
+    # A requested tile replaces the default below and is validated on its own, so only the
+    # default is fitted, with the RS setting it will run with.
+    tile_requested = inputs.requested_tile_m is not None or inputs.requested_tile_n is not None
+    if inputs.device_capacity == 9 and not tile_requested and sm90_fwd_smem_model_applies(inputs):
+        fit_rs = (
+            mma_pv_is_rs if inputs.requested_mma_pv_is_rs is None else inputs.requested_mma_pv_is_rs
+        )
+        tile_m, tile_n = fit_sm90_fwd_tile_to_smem(inputs, tile_m, tile_n, fit_rs)
     # Flattened varlen metadata has one entry per Q tile and cannot split a Q block.
     fixed_sparse_m = (
         inputs.device_capacity in (8, 12)
@@ -968,6 +1198,21 @@ def is_2cta_eligible(
     )
 
 
+def prefers_block_sparse_clc(inputs: FwdHeuristicInputs, *, num_splits: int) -> bool:
+    """Whether a block-sparse forward runs CLC by default.
+
+    Block-sparse work per tile is data dependent, so we are as permissive as possible with
+    dynamic scheduling, which measured good performance wins in this setting (GB300, flex
+    block masks at hd 128 and 192/128).
+    """
+    return (
+        inputs.device_capacity == 10
+        and inputs.use_block_sparsity
+        and not inputs.is_varlen
+        and num_splits == 1
+    )
+
+
 def can_use_static_persistent(
     inputs: FwdHeuristicInputs,
     *,
@@ -980,7 +1225,13 @@ def can_use_static_persistent(
     """Whether static persistence supports this tile mapping."""
     if num_splits > 1 or use_clc_scheduler or inputs.has_varlen_q_semaphore:
         return False
-    dense_noncausal = not inputs.causal and not inputs.local and not inputs.is_varlen_q
+    # Block-sparse work per tile is data dependent; see prefers_block_sparse_clc.
+    dense_noncausal = (
+        not inputs.causal
+        and not inputs.local
+        and not inputs.is_varlen_q
+        and not inputs.use_block_sparsity
+    )
     single_m_block = (
         inputs.packed_max_seqlen_q <= q_stage * tile_m
         and (not inputs.has_cu_seqlens_q or inputs.has_max_seqlen_q_hint)
@@ -1048,6 +1299,12 @@ _CAUSAL_CLC_DEFAULT = {
     ("mxfp8_pv", 128): {
         "sm_100": Sm100Registers(softmax=168, correction=88, other=88),
         "sm_103": Sm100Registers(softmax=168, correction=88, other=88),
+        "sm_107": None,
+    },
+    ("mxfp8_pv_fp32", 64): {"sm_100": None, "sm_103": None, "sm_107": None},
+    ("mxfp8_pv_fp32", 128): {
+        "sm_100": Sm100Registers(softmax=184, correction=64, other=80),
+        "sm_103": Sm100Registers(softmax=184, correction=64, other=80),
         "sm_107": None,
     },
 }
@@ -1140,6 +1397,8 @@ def select_lpt_global(
         )
         and not inputs.local
         and not inputs.is_varlen
+        # Measured on dense causal only.
+        and not inputs.use_block_sparsity
         and num_tiles <= _GLOBAL_LPT_MAX_TILES_PER_SM * inputs.num_sms
     )
 
@@ -1214,18 +1473,51 @@ def sm100_native_pv(inputs: FwdHeuristicInputs) -> bool:
     return inputs.mxfp8_path == "pv"
 
 
+def sm100_num_softmax_stats(
+    *, native_pv: bool, has_lse: bool, fp32_normalizer: bool, dedicated_sf: bool
+) -> int:
+    """Float32 sScale statistics per row: row max, row sum, and native PV's FP32 sum for LSE.
+
+    "fp32" (fp32_normalizer) normalizes O by that FP32 sum, so it shares the row-sum slot,
+    except with dedicated scale columns (sm_107), which keep it separate to avoid
+    correction-warp spills.
+    """
+    separate_lse_sum = native_pv and has_lse and (not fp32_normalizer or dedicated_sf)
+    return 3 if separate_lse_sum else 2
+
+
+# "rounded_p" native PV's all-ones B tiles for the P @ ones row-sum MMAs: N=16 x K=128 elements
+# (pv_ones_n x tile_n), E4M3 and, for causal diagonal blocks on sm_107, BF16. Each ones SMEM
+# field is 1024-byte aligned.
+SM100_PV_ONES_TILE_ELEMS = 16 * 128
+SM100_PV_ONES_ALIGN_BYTES = 1024
+
+
 def sm100_fwd_scale_bytes(inputs: FwdHeuristicInputs, *, q_stage: int) -> tuple[int, int, int]:
-    """Per-CTA (sSFQ, sSFK per K/V stage, fixed) bytes of the MXFP8 forward's UE8M0 block scales.
+    """Per-CTA (sSFQ, sSFK per K/V stage, sSFP) bytes of the MXFP8 forward's UE8M0 block scales.
 
     tcgen05.cp copies whole 128-row x 4-scale chunks, one per 128 channels of head_dim
-    (padding hd64 to a full chunk). Native PV adds one constant chunk for P's scales (fixed);
-    V's scales share the K scale ring. Other forwards have no scale buffers.
+    (padding hd64 to a full chunk). Native PV adds one constant chunk for P's scales (V's
+    scales share the K scale ring). Other forwards have no scale buffers.
     """
     if inputs.mxfp8_path is None:
         return 0, 0, 0
     chunk_bytes = 128 * 4 * ceil_div(inputs.head_dim, 128)
-    fixed = 512 if sm100_native_pv(inputs) else 0
-    return q_stage * chunk_bytes, chunk_bytes, fixed
+    return q_stage * chunk_bytes, chunk_bytes, 512 if sm100_native_pv(inputs) else 0
+
+
+def sm100_pv_ones_bytes(inputs: FwdHeuristicInputs, *, q_stage: int) -> tuple[int, ...]:
+    """Bytes of each all-ones SMEM field of "rounded_p" native PV, in declaration order.
+
+    sm_107 (pv_ones_acc_sum): the E4M3 tile, then the BF16 one, empty without causal.
+    sm_100/sm_103: the E4M3 tile with two Q stages (pv_ones_step_sum), otherwise none.
+    """
+    if not sm100_native_pv(inputs) or inputs.pv_normalizer is PvNormalizer.FP32:
+        return ()
+    tile = SM100_PV_ONES_TILE_ELEMS
+    if sm100_arch_family(inputs.device_arch) == "sm_107":
+        return tile, 2 * tile if inputs.causal else 0
+    return (tile,) if q_stage == 2 else ()
 
 
 def select_sm100_smem_layout(
@@ -1263,10 +1555,14 @@ def select_sm100_smem_layout(
         num_splits=num_splits,
         use_2cta_instrs=use_2cta_instrs,
     )
-    # MXFP8 Q scales count with sQ, and each K/V stage holds its scales.
-    sfq, sfkv, sf_fixed = sm100_fwd_scale_bytes(inputs, q_stage=q_stage)
-    q_o = (max(q + sfq, o) if overlap_sO_sQ else q + sfq + o) + sf_fixed
-    kv_stage = min((_SM100_KV_STAGE_BUDGET_BYTES - q_o) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
+    # MXFP8 Q scales count with sQ, and each K/V stage holds its scales. The budget charges each
+    # all-ones field a full alignment pad.
+    sfq, sfkv, sfp = sm100_fwd_scale_bytes(inputs, q_stage=q_stage)
+    ones = sum(b + SM100_PV_ONES_ALIGN_BYTES for b in sm100_pv_ones_bytes(inputs, q_stage=q_stage))
+    q_o = (max(q + sfq, o) if overlap_sO_sQ else q + sfq + o) + sfp + ones
+    budget_kib = sm107_pv_tuning(inputs).smem_budget_kib
+    budget = _SM100_KV_STAGE_BUDGET_BYTES if budget_kib is None else budget_kib * 1024
+    kv_stage = min((budget - q_o) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
     # 1CTA hd192/128 fits a third stage with the uneven [K, V, K] layout.
     if sm100_uneven_kv_smem(head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs):
         kv_stage = 3
@@ -1296,8 +1592,12 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
         + 1
     )
     header = 8 * num_mbarriers + 4  # Int32 TMEM holding buffer
-    # Float32 sScale: row max and row sum, and native PV's unquantized row sum for LSE.
-    num_stats = 3 if native_pv and inputs.has_lse else 2
+    num_stats = sm100_num_softmax_stats(
+        native_pv=native_pv,
+        has_lse=inputs.has_lse,
+        fp32_normalizer=inputs.pv_normalizer is PvNormalizer.FP32,
+        dedicated_sf=dedicated_sf,
+    )
     header += 4 * s_p_o_stage * config.tile_m * num_stats
     if dynamic_persistent:  # one scheduler stage: full/empty mbarriers and a 4 x Int32 response
         header = round_up(header, 8) + 2 * 8 + 4 * 4
@@ -1321,11 +1621,14 @@ def sm100_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
     total = round_up(header, align)
     for buffer in (o, q, kv_bytes):
         total = round_up(total + buffer, align)
-    # MXFP8 scale buffers follow sK, 128-byte aligned.
-    sfq, sfkv, sf_fixed = sm100_fwd_scale_bytes(inputs, q_stage=q_stage)
+    # MXFP8 scale buffers follow sK, 128-byte aligned, then the all-ones fields, each aligned
+    # in declaration order.
+    sfq, sfkv, sfp = sm100_fwd_scale_bytes(inputs, q_stage=q_stage)
     if sfq:
-        total = round_up(round_up(total + sfq, 128) + kv_stage * sfkv, 128)
-        total = round_up(total + sf_fixed, align)
+        total = round_up(round_up(total + sfq, 128) + kv_stage * sfkv, 128) + sfp
+        for ones in sm100_pv_ones_bytes(inputs, q_stage=q_stage):
+            total = round_up(total, SM100_PV_ONES_ALIGN_BYTES) + ones
+        total = round_up(total, align)
     return total
 
 
@@ -1377,6 +1680,16 @@ class SwapABPolicy:
     # lengths, so large (vLLM-style) page tables never take this rule.
     short_kv_max_tokens: int = 512
     short_kv_min_heads: int = 512
+    # Automatic selection also keeps the standard kernel for decode with a learnable_sink and an
+    # hd64 sliding window shorter than one 256-token KV block (gpt-oss SWA layers: window 128,
+    # 64/8 heads): the window touches one or two blocks, so SwapAB's per-CTA fixed cost dominates.
+    # B200 CUDA-graph decode sweep (bf16, 64/8 heads, 128-token pages, varlen Q, ctx 8192,
+    # batch 1-128, with and without learnable_sink): SwapAB was 1.10-2.27x slower at windows 127
+    # and 255 (equal at batch 32, window 255) and 0.53-1.02x at windows 511 and 1023. Fixed-shape
+    # Q with a sink was not timed. Without a sink the rule does not apply and selection is main's;
+    # a no-sink rule (and fixed-shape Q with a sink) needs a sweep over batch, KV heads and Q
+    # layout. hd128 (32/8 heads) crosses over per batch; not covered.
+    short_window_head_dim: int = 64
 
     def supports_head_dims(self, head_dim: int, head_dim_v: int) -> bool:
         """Tested and benchmarked head dims. Adding a shape needs tests and a decode benchmark."""
@@ -1430,7 +1743,6 @@ class SwapABPolicy:
         unsupported = {
             "cu_seqlens_k": inputs.has_cu_seqlens_k,
             "seqused_q": inputs.has_seqused_q,
-            "learnable_sink": inputs.has_learnable_sink,
             "block_sparse_tensors": inputs.use_block_sparsity,
             "aux_scalars": inputs.has_aux_scalars,
             "fused output quantization": inputs.has_output_quant,
@@ -1474,12 +1786,27 @@ class SwapABPolicy:
         return inputs.max_seqlen_k if inputs.seqlen_k_capacity is None else inputs.seqlen_k_capacity
 
     def slower_than_standard(self, inputs: FwdHeuristicInputs) -> bool:
-        """Measured SwapAB losses that automatic selection avoids; see short_kv_max_tokens."""
-        return (
+        """Measured SwapAB losses that automatic selection avoids; see short_kv_max_tokens and
+        short_window_head_dim."""
+        short_kv = (
             max(inputs.head_dim, inputs.head_dim_v) <= 128
             and self.seqlen_k_capacity(inputs) <= self.short_kv_max_tokens
             and inputs.batch_size * inputs.num_heads_kv >= self.short_kv_min_heads
         )
+        short_window = (
+            inputs.has_learnable_sink
+            and inputs.head_dim == inputs.head_dim_v == self.short_window_head_dim
+            and inputs.local
+            and inputs.window_size_left is not None
+            and 0 <= inputs.window_size_left < self.tile_n
+        )
+        # SM103 (B300) decode with learnable_sink keeps the standard kernel for now: SwapAB was
+        # 2-17 % slower at ctx 1024 with batch >= 32 and 7-22 % slower for windows 511 / 1023 at
+        # batch 64-128 (bf16, hd64, 64/8 heads, 128-token pages), though 3-14 % faster at
+        # ctx >= 4K. Admitting the winning cells needs an SM103 batch bound. A SwapAB request
+        # still overrides.
+        sm103_sink = inputs.device_arch == 103 and inputs.has_learnable_sink
+        return short_kv or short_window or sm103_sink
 
     def per_sequence_splits(self, inputs: FwdHeuristicInputs) -> bool:
         """Whether SwapAB takes per-sequence split counts from the prepare-scheduler kernel.
@@ -1626,6 +1953,8 @@ def needs_split_metadata(config: FwdConfig, inputs: FwdHeuristicInputs) -> bool:
         config.num_splits > 1
         and inputs.device_capacity in (10, 11)
         and inputs.is_varlen_q
+        # SM90 SplitKV uses a static split count (no per-sequence split metadata).
+        and inputs.device_capacity != 9
         and not inputs.has_caller_scheduler_metadata
         and not inputs.disable_scheduler_metadata
     )
@@ -1781,8 +2110,28 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
-    elif device_capacity not in (9, 10, 11) or inputs.mxfp8_path is not None:
-        # Only SM90/SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
+    elif device_capacity == 9 and inputs.mxfp8_path is None:
+        # SM90 SplitKV with the occupancy rule. On H100 SXM it was not slower than unsplit
+        # (GPU time, kernel + combine) over 1419 shapes: page size 1/64/128 and dense KV,
+        # causal, non-causal and a 1023 window, bf16 and fp16, seqlen_q 1 to 2048, hd64-256,
+        # batch 1-64, context 512-32K, except 2-way splits of short KV ranges (excluded below).
+        # Without CUDA graphs a split also adds the combine launch to the host time.
+        num_splits = (
+            1
+            if inputs.use_block_sparsity
+            or inputs.seqlen_k_per_split is not None
+            or inputs.has_caller_scheduler_metadata
+            else num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
+        )
+        # A 2-way split of a short KV range (under 16 N blocks, e.g. 1K context) measured up
+        # to 14% slower on H100 SXM (132 SMs): the extra combine costs more than the shorter
+        # loop saves. 16 is a chosen cut-off between the slower rows (8 and 13 N blocks) and
+        # the next measured point (66 N blocks); other GPUs were not measured. 3-way splits of
+        # a 1K context, which the rule keeps, measured 1.11-1.36x faster.
+        if num_splits == 2 and num_n_blocks < 16:
+            num_splits = 1
+    elif not is_sm100_family or inputs.mxfp8_path is not None:
+        # Only SM90 and SM100/SM110 implement SplitKV, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
@@ -1821,10 +2170,12 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         num_n_blocks=num_n_blocks,
         is_split_kv=is_split_kv,
     )
-    # CLC runs by default only on measured cells; explicit configs may choose it elsewhere.
+    # CLC runs by default only on measured dense causal cells and on block-sparse calls;
+    # explicit configs may choose it elsewhere.
     default_clc, _ = causal_clc_policy(
         inputs, num_splits=num_splits, q_stage=q_stage, use_2cta_instrs=use_2cta_instrs
     )
+    default_clc = default_clc or prefers_block_sparse_clc(inputs, num_splits=num_splits)
     use_clc_scheduler = (
         is_sm100_family
         and (tuned.clc or default_clc)
@@ -1909,6 +2260,7 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
         kv_stage=kv_stage,
         lpt_global=lpt_global,
         sm_stats_cross_stage=select_sm_stats_cross_stage(inputs, use_s_ping_pong=use_s_ping_pong),
+        **select_sm107_pv_schedule(inputs),
     )
     validate_fwd_config(config, inputs)
     return config
@@ -1918,8 +2270,9 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
     """Apply changes to base and re-derive the fields the selector computes from them.
 
     registers, the exp2 emulation, the SM100 SMEM layout (overlap_sO_sQ, kv_stage), the softmax
-    stats release order, and lpt_global are recomputed for the changed tile, stage, split, 2CTA,
-    S ping-pong, PackGQA, and scheduler choices unless changes sets them. The result is validated.
+    stats release order, lpt_global, and the sm_107 native PV schedule are recomputed for the
+    changed tile, stage, split, 2CTA, S ping-pong, PackGQA, and scheduler choices unless changes
+    sets them. The result is validated.
     """
     config = replace(base, **changes)
     # use_dynamic_varlen runs with the tile semaphore the interface allocates.
@@ -1937,6 +2290,9 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
             overlap_sO_sQ=False,
             kv_stage=0,
             sm_stats_cross_stage=False,
+            split_p_k64=False,
+            sm_stats_mbarrier=False,
+            sm_stats_early=False,
         )
     else:
         ex2_emu_freq, ex2_emu_start_frg = select_ex2_emu(
@@ -1973,6 +2329,7 @@ def derive_fwd_config(base: FwdConfig, inputs: FwdHeuristicInputs, **changes) ->
                 use_2cta_instrs=config.use_2cta_instrs,
                 num_splits=config.num_splits,
             ),
+            **select_sm107_pv_schedule(resolved),
         )
     # The register tables cover only supported tiles and stages; validation rejects the rest.
     if "registers" not in changes and not config.use_swapab:
@@ -2035,6 +2392,9 @@ _FWD_SM100_ONLY_NEUTRAL_FIELDS = dict(
     kv_stage=0,
     lpt_global=False,
     sm_stats_cross_stage=False,
+    split_p_k64=False,
+    sm_stats_mbarrier=False,
+    sm_stats_early=False,
 )
 
 
@@ -2054,6 +2414,8 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError(
             f"Config targets SM{config.device_capacity}, but the problem targets SM{inputs.device_capacity}"
         )
+    if inputs.pv_normalizer is PvNormalizer.FP32 and not sm100_native_pv(inputs):
+        raise ValueError("The FP32 PV normalizer requires native MXFP8 PV")
     if config.use_swapab:
         reason = SWAPAB.rejection(inputs)
         if reason is not None:
@@ -2128,10 +2490,35 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         if capacity == 9 and inputs.is_sm90_native_fp8 and not config.mma_pv_is_rs:
             raise ValueError("SM90 native FP8 requires mma_pv_is_rs=True")
+        # vLLM fork: native FP8 and head_dim 512 size their own shared memory (1-byte
+        # operands, a transposed V copy, one stage), which this 16-bit model does not cover.
+        if (
+            capacity == 9
+            and sm90_fwd_smem_model_applies(inputs)
+            and (smem_bytes := sm90_fwd_smem_bytes(config, inputs)) > SM90_SMEM_BYTES
+        ):
+            # Otherwise the launch fails with cudaErrorInvalidValue (CUDA_LAUNCH_INVALID_CONFIG).
+            raise ValueError(
+                f"SM90 forward tile {(config.tile_m, config.tile_n)} at head dims "
+                f"{(inputs.head_dim, inputs.head_dim_v)} needs {smem_bytes} bytes of shared "
+                f"memory (Q, two K/V stages{'' if config.mma_pv_is_rs else ', P'}); SM90 "
+                f"provides {SM90_SMEM_BYTES}"
+            )
         neutral = _FWD_SM100_ONLY_NEUTRAL_FIELDS
         if capacity == 9:
-            # SM90 implements SplitKV with a fixed split count.
+            # SM90 implements SplitKV (fp32 partials + the shared combine kernel).
             neutral = {k: v for k, v in neutral.items() if k != "num_splits"}
+            if config.num_splits > 1:
+                if inputs.use_block_sparsity:
+                    raise ValueError("SM90 SplitKV does not support block sparsity")
+                if inputs.seqlen_k_per_split is not None:
+                    raise ValueError("SM90 SplitKV does not support seqlen_k_per_split")
+                # The SM90 kernel splits every row num_splits ways; per-sequence split counts in
+                # caller-built metadata would make the combine drop partials.
+                if inputs.has_caller_scheduler_metadata:
+                    raise ValueError(
+                        "SM90 SplitKV does not support caller-built scheduler_metadata"
+                    )
         mismatched = [name for name, value in neutral.items() if getattr(config, name) != value]
         if mismatched:
             raise ValueError(
@@ -2163,6 +2550,13 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         config.tile_n != 128 or config.num_splits != 1 or config.pack_gqa
     ):
         raise ValueError("MXFP8 forward requires 128 x 128 tiles, one split, and no PackGQA")
+    if (
+        sm100_native_pv(inputs)
+        and inputs.pv_normalizer is PvNormalizer.ROUNDED_P
+        and config.ex2_emu_freq != 0
+    ):
+        # See select_ex2_emu: the rounded-P normalizer needs the P that MUFU.EX2 produces.
+        raise ValueError('The "rounded_p" PV normalizer requires hardware exp2 (ex2_emu_freq=0)')
 
     if config.num_splits > 1:
         if inputs.head_dim_v_padded >= 192 and inputs.head_dim_v != 256:
@@ -2209,6 +2603,11 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         raise ValueError("S ping-pong is not supported for this forward problem")
     if config.use_s_ping_pong and config.sm_stats_cross_stage:
         raise ValueError("S ping-pong keeps its own softmax stats release order")
+    sm107_pv = sm100_arch_family(inputs.device_arch) == "sm_107" and sm100_native_pv(inputs)
+    if (config.split_p_k64 or config.sm_stats_mbarrier or config.sm_stats_early) and not sm107_pv:
+        raise ValueError(
+            "split_p_k64, sm_stats_mbarrier, and sm_stats_early need sm_107 native MXFP8 PV"
+        )
     if config.use_2cta_instrs and not is_2cta_eligible(
         inputs,
         tile_m=config.tile_m,
@@ -3491,6 +3890,53 @@ def validate_bwd_registers(config: BwdConfig) -> None:
 
 # Per-CTA dynamic shared memory on SM90.
 SM90_SMEM_BYTES = 227 * 1024
+
+
+def sm90_fwd_smem_model_applies(inputs: FwdHeuristicInputs) -> bool:
+    """Whether sm90_fwd_tile_smem_bytes models this forward: 16-bit operands, two stages.
+
+    vLLM fork: the native FP8 forward and head_dim 512 (two stages do not fit) are sized by
+    their own tile rules.
+    """
+    return not inputs.is_sm90_native_fp8 and max(inputs.head_dim, inputs.head_dim_v) <= 256
+
+
+def sm90_fwd_smem_bytes(config: FwdConfig, inputs: FwdHeuristicInputs) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage for a selected config."""
+    return sm90_fwd_tile_smem_bytes(
+        config.tile_m, config.tile_n, config.mma_pv_is_rs, inputs.head_dim, inputs.head_dim_v
+    )
+
+
+def sm90_fwd_tile_smem_bytes(
+    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+) -> int:
+    """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
+
+    The interface builds the SM90 forward with num_stages=2 and Q_in_regs=False and 2-byte
+    elements; head dims are padded to a multiple of 16. The epilogue writes O at sQ's address;
+    O may run over sK and sP, but the struct is padded so that O ends inside it.
+    """
+    element_bytes = 2  # FP16 / BF16
+    num_stages = 2
+    tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
+    buffers = (  # (bytes, alignment)
+        (8 * 2, 8),  # Q mbarriers
+        (8 * 2 * num_stages, 8),  # K mbarriers
+        (8 * 2 * num_stages, 8),  # V mbarriers
+        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
+        (tile_m * tile_hdim * element_bytes, 1024),  # sQ
+        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
+        (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    )
+    total = 0
+    for i, (size, align) in enumerate(buffers):
+        total = round_up(total, align)
+        if i == 4:
+            sO_end = total + tile_m * tile_hdimv * element_bytes
+        total += size
+    # The struct pads its end to hold O and rounds its size up to its 1024-byte alignment.
+    return round_up(max(total, sO_end), 1024)
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:

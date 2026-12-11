@@ -10,9 +10,12 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from flash_attn.cute import config as config_module
 from flash_attn.cute import interface
 from flash_attn.cute.config import (
+    SM100_PV_ONES_ALIGN_BYTES,
+    SM100_PV_ONES_TILE_ELEMS,
     SM100_SMEM_BYTES,
     FwdConfig,
     FwdHeuristicInputs,
+    PvNormalizer,
     Sm90Registers,
     Sm100Registers,
     TunedSm100Overrides,
@@ -22,7 +25,13 @@ from flash_attn.cute.config import (
     select_registers,
     select_sm100_smem_layout,
     sm100_fwd_smem_bytes,
+    sm100_smem_capacity,
     sm100_uneven_kv_smem,
+    SM90_SMEM_BYTES,
+    sm90_fwd_tile_smem_bytes,
+    fit_tile_to_block_sparsity,
+    select_sm90_tile,
+    sm90_fwd_smem_bytes,
     validate_fwd_config,
 )
 
@@ -328,8 +337,14 @@ def test_explicit_dynamic_varlen_config_validation(changes, match):
         (_DECODE, 128, 128),
         ({**_DECODE, "max_seqlen_k": 8192}, 64, 128),
         ({"requested_num_splits": None}, 1, 128),
+        # SM90 uses the same occupancy rule; SM80 and SM120 do not split.
         ({**_DECODE, "device_arch": 90}, 128, 128),
-        ({**_DECODE, "device_arch": 120}, 1, 128),
+        ({**_DECODE, "device_arch": 90, "use_block_sparsity": True}, 1, 128),
+        # SM90: a 2-way split of a short KV range (8 N blocks) stays unsplit; 4-way is kept.
+        ({**_DECODE, "device_arch": 90, "num_heads": 66, "num_heads_kv": 66, "max_seqlen_k": 1024}, 1, 128),
+        ({**_DECODE, "device_arch": 90, "num_heads": 33, "num_heads_kv": 33, "max_seqlen_k": 1024}, 4, 128),
+        ({**_DECODE, "device_arch": 90, "num_heads": 66, "num_heads_kv": 66, "max_seqlen_k": 8192}, 2, 128),
+        ({**_DECODE, "device_arch": 80}, 1, 64),
         # Diff-head SplitKV reselects: tile_n=64 for long KV, no split for short KV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, 128, 64),
         ({**_DECODE, **_HD192, "requested_num_splits": 4, "max_seqlen_k": 1024}, 1, 128),
@@ -1043,24 +1058,62 @@ def test_mxfp8_qk_policy_follows_its_own_rows():
     assert select_fwd_config(causal_hd64._replace(device_arch=103)).sm_stats_cross_stage
 
 
-@pytest.mark.parametrize("mxfp8_path", ["qk", "pv"])
+_PV_FP32 = dict(mxfp8_path="pv", pv_normalizer=PvNormalizer.FP32)
+# (mxfp8_path, pv_normalizer): QK-only, then native PV with each normalizer.
+_MXFP8_MODES = [
+    ("qk", PvNormalizer.ROUNDED_P), ("pv", PvNormalizer.ROUNDED_P), ("pv", PvNormalizer.FP32)
+]
+
+
+def pv_ones_bytes(device_arch, causal):
+    """Fixed SMEM of "rounded_p" native PV's all-ones tiles: E4M3 (+ BF16 if causal on sm_107)
+    plus alignment padding per field."""
+    tile, align = SM100_PV_ONES_TILE_ELEMS, SM100_PV_ONES_ALIGN_BYTES
+    if device_arch == 107:
+        return tile + (2 * tile if causal else 0) + 2 * align
+    return tile + align
+
+
+@pytest.mark.parametrize(("mxfp8_path", "pv_normalizer"), _MXFP8_MODES)
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("device_arch", [100, 103, 107])
-def test_mxfp8_kv_stages_fit_the_scales(mxfp8_path, head_dim, causal, device_arch):
+def test_mxfp8_kv_stages_fit_the_scales(mxfp8_path, pv_normalizer, head_dim, causal, device_arch):
     inputs = make_inputs(dtype="torch.float8_e4m3fn", head_dim=head_dim, head_dim_v=head_dim,
-                         causal=causal, device_arch=device_arch, mxfp8_path=mxfp8_path)
+                         causal=causal, device_arch=device_arch, mxfp8_path=mxfp8_path,
+                         pv_normalizer=pv_normalizer)
     config = select_fwd_config(inputs)
     # Fixed storage: E4M3 Q + Q scales + BF16 O (+ one P-scale chunk for native PV).
     # Each K/V stage: max(K bytes, V bytes) + one shared scale chunk.
     rows = config.q_stage * 128
     q_o = rows * head_dim + config.q_stage * 512 + rows * head_dim * 2
-    q_o += 512 if mxfp8_path == "pv" else 0
+    q_o += 0 if mxfp8_path == "qk" else 512
+    rounded_p = mxfp8_path == "pv" and pv_normalizer is PvNormalizer.ROUNDED_P
+    if rounded_p and (device_arch == 107 or config.q_stage == 2):
+        q_o += pv_ones_bytes(device_arch, causal)  # all-ones tiles of the P row-sum MMAs
     bf16_v = mxfp8_path == "qk" or causal  # causal native PV: BF16 diagonal V blocks
     kv_stage_bytes = 128 * head_dim * (2 if bf16_v else 1) + 512
-    assert config.kv_stage == min((224 * 1024 - q_o) // kv_stage_bytes, 32)
+    # sm_107 causal hd128 native PV takes a 288 KiB budget (SM107_MXFP8_PV_TUNING).
+    sm107_causal_hd128_pv = (device_arch, mxfp8_path, causal, head_dim) == (107, "pv", True, 128)
+    budget_kib = 288 if sm107_causal_hd128_pv else 224
+    assert config.kv_stage == min((budget_kib * 1024 - q_o) // kv_stage_bytes, 32)
     for has_lse in (False, True):
-        assert sm100_fwd_smem_bytes(config, inputs._replace(has_lse=has_lse)) <= SM100_SMEM_BYTES
+        smem_bytes = sm100_fwd_smem_bytes(config, inputs._replace(has_lse=has_lse))
+        assert smem_bytes <= sm100_smem_capacity(device_arch)
+
+
+def test_sm107_pv_ones_tiles_fill_the_smem_capacity():
+    # Non-causal "rounded_p" hd64, two Q stages, 32 K/V stages, no LSE: sSFP ends 512 bytes past
+    # a 1 KiB boundary and the 2 KiB E4M3 ones tile starts at the next one, ending at exactly
+    # 327 KiB. LSE's third statistic grows the header past its 1 KiB boundary: 1 KiB over.
+    inputs = make_inputs(dtype="torch.float8_e4m3fn", device_arch=107, mxfp8_path="pv")
+    config = replace(select_fwd_config(inputs), kv_stage=32)
+    assert (config.q_stage, config.overlap_sO_sQ) == (2, False)
+    assert sm100_fwd_smem_bytes(config, inputs) == 327 * 1024
+    validate_fwd_config(config, inputs)
+    with_lse = inputs._replace(has_lse=True)
+    with pytest.raises(ValueError, match=f"needs {328 * 1024} bytes"):
+        validate_fwd_config(replace(select_fwd_config(with_lse), kv_stage=32), with_lse)
 
 
 def test_mxfp8_pv_register_splits():
@@ -1071,22 +1124,21 @@ def test_mxfp8_pv_register_splits():
         assert not (config.use_2cta_instrs or config.use_s_ping_pong)
         return astuple(config.registers)
 
-    # sm_100/sm_103: the MMA warp needs more than the hd128 FP8 default leaves it.
-    assert registers() == (184, 80, 64)
+    # sm_100/sm_103 with two Q stages: the ones MMA adds MMA-warp pressure at hd128.
+    assert registers() == (176, 64, 96)
+    # Otherwise the MMA warp needs more than the hd128 FP8 default leaves it.
+    assert registers(max_seqlen_q=128, total_q=256) == (184, 80, 64)
     assert registers(head_dim=64, head_dim_v=64) == (192, 64, 64)
-    assert registers(device_arch=103) == (168, 96, 80)
-    # sm_107 has dedicated scale columns: only hd64 overrides the FP8 split.
-    assert registers(device_arch=107, head_dim=64, head_dim_v=64) == (160, 96, 96)
-    assert registers(device_arch=107) == astuple(
-        select_fwd_config(pv._replace(device_arch=107, mxfp8_path=None, pack_gqa=False,
-                                      disable_2cta=True)).registers
-    )
-    # Causal native PV without CLC runs a single-tile scheduler, so sm_103 keeps the sm_100
-    # split, and sm_107 hd64 keeps the FP8 one.
+    assert registers(device_arch=103, max_seqlen_q=128, total_q=256) == (168, 96, 80)
+    # sm_107 has dedicated scale columns and its own "rounded_p" table.
+    assert registers(device_arch=107) == (192, 80, 48)
+    assert registers(device_arch=107, head_dim=64, head_dim_v=64) == (176, 96, 64)
+    assert registers(device_arch=107, head_dim=64, head_dim_v=64, causal=True) == (184, 72, 72)
+    # Causal native PV without CLC runs a single-tile scheduler: no sm_103-specific split, so
+    # both families take the ones-MMA causal hd128 split.
     causal_103 = pv._replace(device_arch=103, causal=True)
     no_clc = derive_fwd_config(select_fwd_config(causal_103), causal_103, use_clc_scheduler=False)
-    assert astuple(no_clc.registers) == (184, 80, 64)
-    assert registers(device_arch=107, head_dim=64, head_dim_v=64, causal=True) == (168, 96, 80)
+    assert astuple(no_clc.registers) == (176, 80, 80)
 
 
 _MXFP8_CAUSAL = dict(dtype="torch.float8_e4m3fn", causal=True)
@@ -1108,6 +1160,9 @@ _MXFP8_CLC_HD64 = Sm100Registers(softmax=184, correction=64, other=80)
         ({"mxfp8_path": "pv", "device_arch": 100}, True, None),
         ({"mxfp8_path": "pv", "device_arch": 103}, True, _MXFP8_CLC_HD64),
         ({"mxfp8_path": "pv", "device_arch": 107}, False, None),
+        ({**_PV_FP32, "device_arch": 103, **_HD128}, True, _MXFP8_CLC_HD64),
+        ({**_PV_FP32, "device_arch": 107, **_HD128}, True, None),
+        ({**_PV_FP32, "device_arch": 103}, True, None),
     ],
 )
 def test_causal_mxfp8_clc_cells(changes, clc, registers):
@@ -1128,3 +1183,308 @@ def test_mxfp8_pv_keeps_hardware_exp2():
     assert fp8.ex2_emu_freq > 0
     config = select_fwd_config(pv)
     assert (config.ex2_emu_freq, config.ex2_emu_start_frg) == (0, 0)
+    emulated = replace(config, ex2_emu_freq=8, ex2_emu_start_frg=1)
+    with pytest.raises(ValueError, match="requires hardware exp2"):
+        validate_fwd_config(emulated, pv)
+    validate_fwd_config(emulated, pv._replace(pv_normalizer=PvNormalizer.FP32))
+
+
+@pytest.mark.parametrize("mxfp8_path", [None, "qk"])
+def test_fp32_normalizer_requires_native_pv(mxfp8_path):
+    inputs = make_inputs(dtype="torch.float8_e4m3fn", mxfp8_path=mxfp8_path)
+    config = select_fwd_config(inputs)
+    with pytest.raises(ValueError, match="requires native MXFP8 PV"):
+        validate_fwd_config(config, inputs._replace(pv_normalizer=PvNormalizer.FP32))
+
+
+def test_mxfp8_pv_fp32_policy():
+    fp32 = make_inputs(dtype="torch.float8_e4m3fn", head_dim=128, head_dim_v=128, **_PV_FP32)
+    # sm_100 "fp32" has its own spill-free splits; sm_103 keeps the native-PV one.
+    assert astuple(select_fwd_config(fp32).registers) == (176, 64, 96)
+    assert astuple(select_fwd_config(fp32._replace(device_arch=103)).registers) == (168, 96, 80)
+    assert astuple(select_fwd_config(fp32._replace(device_arch=107)).registers) == (168, 96, 80)
+    # Causal "fp32" hd128 runs CLC with its own split on sm_100 and sm_103.
+    causal_inputs = fp32._replace(causal=True)
+    causal = select_fwd_config(causal_inputs)
+    assert causal.use_clc_scheduler and astuple(causal.registers) == (184, 64, 80)
+    no_clc = derive_fwd_config(causal, causal_inputs, use_clc_scheduler=False)
+    assert astuple(no_clc.registers) == (192, 64, 64)
+    # "fp32" emulates half the exp2 pairs in eligible fragments (32 of 128 columns); the first and
+    # last fragments stay on MUFU.EX2.
+    assert (causal.ex2_emu_freq, causal.ex2_emu_start_frg) == (8, 1)
+    assert select_fwd_config(fp32._replace(device_arch=103)).ex2_emu_freq == 0
+    assert select_fwd_config(fp32).sm_stats_cross_stage
+    assert not select_fwd_config(
+        fp32._replace(pv_normalizer=PvNormalizer.ROUNDED_P)
+    ).sm_stats_cross_stage
+
+
+@pytest.mark.parametrize("pv_normalizer", list(PvNormalizer))
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_sm107_native_pv_schedule_follows_its_table(pv_normalizer, causal, head_dim):
+    inputs = make_inputs(dtype="torch.float8_e4m3fn", head_dim=head_dim, head_dim_v=head_dim,
+                         causal=causal, device_arch=107, mxfp8_path="pv",
+                         pv_normalizer=pv_normalizer)
+    config = select_fwd_config(inputs)
+    tuning = config_module.SM107_MXFP8_PV_TUNING.get(
+        (pv_normalizer, head_dim, causal), config_module.Sm107PvTuning()
+    )
+    schedule = (config.split_p_k64, config.sm_stats_mbarrier, config.sm_stats_early)
+    assert schedule == (tuning.split_p, tuning.stats_mbarrier, tuning.early_stats)
+    # Each field is an explicit choice on sm_107 native PV; derive keeps a set one.
+    flipped = derive_fwd_config(config, inputs, split_p_k64=not config.split_p_k64)
+    assert flipped.split_p_k64 != config.split_p_k64
+    # Off that path the fields stay False and validation rejects them.
+    for changes in (
+        {"device_arch": 100},
+        {"mxfp8_path": "qk", "pv_normalizer": PvNormalizer.ROUNDED_P},
+    ):
+        other = inputs._replace(**changes)
+        other_config = select_fwd_config(other)
+        assert not (other_config.split_p_k64 or other_config.sm_stats_mbarrier
+                    or other_config.sm_stats_early)
+        with pytest.raises(ValueError, match="need sm_107 native MXFP8 PV"):
+            validate_fwd_config(replace(other_config, sm_stats_early=True), other)
+
+
+@pytest.mark.parametrize("dims", [_HD128, _HD192], ids=["hd128", "hd192"])
+def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
+    # A block mask (e.g. flex attention's causal block mask, which reaches FA4 as noncausal)
+    # gives Q tiles different amounts of work; an up-front static split would idle SMs.
+    dense = select_fwd_config(make_inputs(**dims))
+    sparse = select_fwd_config(make_inputs(use_block_sparsity=True, **dims))
+    assert dense.is_static_persistent and not dense.use_clc_scheduler
+    assert sparse.use_clc_scheduler and not sparse.is_static_persistent
+    # Global LPT was measured on dense causal only; few tiles per SM would otherwise enable it.
+    few_tiles = make_inputs(causal=True, batch_size=1, num_heads=4, num_heads_kv=4, **dims)
+    causal_sparse = select_fwd_config(few_tiles._replace(use_block_sparsity=True))
+    assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, _HD128, _HD256, _DECODE, _SEMAPHORE, dict(device_arch=90), dict(device_arch=103, **_DECODE)],
+    ids=["base", "hd128", "hd256", "decode", "semaphore", "sm90", "sm103_decode"],
+)
+def test_fwd_compile_key_config_is_the_cached_codegen_config(changes):
+    """The compile-key config equals the uncached expression it replaces, and repeated calls reuse
+    one object (no dataclasses.replace per call)."""
+    config = select_fwd_config(make_inputs(**changes))
+    expected = replace(interface.fwd_codegen_config(config), use_dynamic_varlen=False)
+    assert interface._fwd_compile_key_config(config) == expected
+    assert interface._fwd_compile_key_config(config) is interface._fwd_compile_key_config(config)
+
+
+@pytest.mark.parametrize("d", [64, 96, 128, 192, 256])
+def test_sm90_default_fwd_tile_fits_shared_memory(d):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=d)
+    config = select_fwd_config(inputs)
+    assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES
+    validate_fwd_config(config, inputs)
+
+
+_SM90_MASKING = {
+    "none": {},
+    "causal": dict(causal=True),
+    "local": dict(local=True, window_size_left=256, window_size_right=0),
+}
+
+
+@pytest.mark.parametrize("masking", list(_SM90_MASKING))
+def test_sm90_default_fwd_tile_fits_shared_memory_all_head_dims(masking):
+    # The tile table is keyed on head_dim; head_dim_v can be anything the interface admits.
+    for d, dv in itertools.product(range(8, 257, 8), repeat=2):
+        inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **_SM90_MASKING[masking])
+        config = select_fwd_config(inputs)
+        assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES, (d, dv, config)
+        # tile_m 192 runs out of registers for the O accumulator above head_dim_v 192.
+        assert config.tile_m < 192 or dv <= 192, (d, dv, config)
+        validate_fwd_config(config, inputs)
+
+
+# Defaults for a wider V, each run on H100 against an FP32 reference. On main, (64, 192) hit an
+# illegal address (O past the end of shared memory), (64, 256) and (96, 256) failed in ptxas,
+# and (96, 192) and (192, 256) failed to launch.
+@pytest.mark.parametrize(
+    ("d", "dv", "tile"),
+    [
+        (64, 192, (192, 128)),
+        (64, 256, (128, 128)),
+        (96, 192, (192, 112)),
+        (96, 256, (128, 112)),
+        (192, 256, (128, 96)),
+        # Narrower tile_n where main's tile is slower on H100 (sm90_tile_n_for_wider_v).
+        (128, 256, (128, 96)),
+        (112, 240, (128, 112)),
+        # Unchanged from main.
+        (64, 128, (192, 128)),
+        (128, 192, (128, 128)),
+        (128, 224, (128, 128)),
+        (256, 128, (128, 80)),
+    ],
+)
+def test_sm90_default_fwd_tile_for_wider_v(d, dv, tile):
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, causal=True))
+    assert (config.tile_m, config.tile_n) == tile
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("sparse_block", [(128, 128), (192, 128), (192, 144), (128, 96), (64, 64)])
+def test_sm90_default_fwd_tile_fits_shared_memory_block_sparse(sparse_block, varlen):
+    # SM90 block sparsity maps one sparse KV block to one tile (no KV subtiles), and varlen
+    # block sparsity needs the sparse Q block to equal tile_m. The shared-memory fit keeps
+    # tile_n (and, for varlen, tile_m) and raises when that tile cannot fit.
+    sparse_q, sparse_kv = sparse_block
+    for d, dv in itertools.product(range(16, 257, 16), repeat=2):
+        inputs = make_inputs(
+            device_arch=90, head_dim=d, head_dim_v=dv, use_block_sparsity=True,
+            sparse_q_block_size=sparse_q, sparse_kv_block_size=sparse_kv, has_cu_seqlens_q=varlen,
+        )
+        table_m, table_n = fit_tile_to_block_sparsity(
+            *select_sm90_tile(d, dv, False, False, sparse_q)[:2], sparse_q, sparse_kv
+        )
+        try:
+            config = select_fwd_config(inputs)
+        except ValueError as e:
+            assert "No SM90 forward tile with tile_n = sparse KV block" in str(e), (d, dv)
+            assert dv > d, (d, dv)
+            continue
+        assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES, (d, dv, config)
+        assert config.tile_n == table_n and sparse_q % config.tile_m == 0, (d, dv, config)
+        if varlen:
+            assert config.tile_m == table_m, (d, dv, config)
+
+
+@pytest.mark.parametrize("page_size", [64, 128, 144])
+def test_sm90_default_fwd_tile_fits_shared_memory_paged(page_size):
+    for d, dv in itertools.product(range(8, 257, 8), repeat=2):
+        inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, page_size=page_size)
+        base_tile_n = select_sm90_tile(d, dv, False, False, None)[1]
+        try:
+            config = select_fwd_config(inputs)
+        except ValueError as e:
+            # Non-TMA paged KV (page_size != tile_n) needs head dims divisible by 16, as on
+            # main; a default that had paged TMA never loses it to the fit.
+            assert "Non-TMA paged KV requires" in str(e) and page_size != base_tile_n, (d, dv)
+            continue
+        assert sm90_fwd_smem_bytes(config, inputs) <= SM90_SMEM_BYTES, (d, dv, config)
+        if page_size == base_tile_n:
+            assert config.tile_n == page_size, (d, dv, config)
+
+
+@pytest.mark.parametrize(
+    ("d", "dv", "changes", "tile"),
+    [
+        # Main's tiles need more than 227 KiB here. Sparse keeps tile_n = sparse KV block,
+        # paged keeps tile_n = page_size (TMA).
+        (88, 248, dict(use_block_sparsity=True, sparse_q_block_size=128,
+                       sparse_kv_block_size=128), (64, 128)),
+        (72, 168, dict(page_size=144), (128, 144)),  # irregular head dims keep paged TMA
+        (72, 184, dict(page_size=128), (192, 128)),
+    ],
+)
+def test_sm90_fwd_tile_fit_keeps_sparse_and_paged_constraints(d, dv, changes, tile):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **changes)
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n) == tile
+    validate_fwd_config(config, inputs)
+
+
+@pytest.mark.parametrize(
+    ("dv", "tile_n"), [(96, 144), (112, 144), (120, 128), (128, 128), (144, 144)]
+)
+def test_sm90_noncausal_hdim96_tile_n_for_wider_v(dv, tile_n):
+    # (192, 144) falls to about 185 TFLOPS at head_dim_v 120-128 on H100; (192, 128) runs at
+    # about 610. Sparse blocks and paged TMA keep the table's tile_n.
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=96, head_dim_v=dv))
+    assert (config.tile_m, config.tile_n) == (192, tile_n)
+    paged = make_inputs(device_arch=90, head_dim=96, head_dim_v=128, page_size=144)
+    assert select_fwd_config(paged).tile_n == 144
+
+
+@pytest.mark.parametrize(
+    ("d", "dv", "split", "tile"),
+    [
+        # The narrower wider-V tile_n is used only when it divides seqlen_k_per_split;
+        # otherwise main's tile stays.
+        (96, 128, 144, (192, 144)),
+        (96, 128, 256, (192, 128)),
+        (128, 256, 128, (128, 128)),
+        (128, 256, 384, (128, 96)),
+        (112, 240, 224, (128, 112)),
+    ],
+)
+def test_sm90_wider_v_tile_n_keeps_kv_split(d, dv, split, tile):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, seqlen_k_per_split=split)
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n) == tile
+    validate_fwd_config(config, inputs)
+
+
+def test_sm90_requested_tile_skips_default_fit():
+    # Varlen block sparsity at (96, 256) with (128, 144) blocks: the default non-RS tile does not
+    # fit, but the requested (128, 144) runs RS (228352 bytes), as on main.
+    inputs = make_inputs(
+        device_arch=90, head_dim=96, head_dim_v=256, use_block_sparsity=True,
+        sparse_q_block_size=128, sparse_kv_block_size=144, has_cu_seqlens_q=True,
+        requested_tile_m=128, requested_tile_n=144,
+    )
+    config = select_fwd_config(inputs)
+    assert (config.tile_m, config.tile_n, config.mma_pv_is_rs) == (128, 144, True)
+    assert sm90_fwd_smem_bytes(config, inputs) == 228352
+    validate_fwd_config(config, inputs)
+
+
+def test_sm90_fwd_tile_fit_rejects_varlen_block_sparse_that_cannot_fit():
+    # Varlen block sparsity fixes both tile_m and tile_n; at (192, 256) the (128, 112) tile
+    # needs 250880 bytes, so selection raises before kernel construction (main launched it and
+    # failed with CUDA_LAUNCH_INVALID_CONFIG).
+    inputs = make_inputs(
+        device_arch=90, head_dim=192, head_dim_v=256, use_block_sparsity=True,
+        sparse_q_block_size=128, sparse_kv_block_size=112, has_cu_seqlens_q=True,
+    )
+    assert sm90_fwd_tile_smem_bytes(128, 112, True, 192, 256) == 250880
+    with pytest.raises(ValueError, match="No SM90 forward tile with tile_n = sparse KV block = 112"):
+        select_fwd_config(inputs)
+
+
+def test_sm90_fwd_smem_counts_o_end():
+    # The epilogue writes O at sQ's address, and O may run over sK and sP. At (72, 256) the
+    # (128, 128) tile keeps main's layout: O ends inside sP.
+    assert sm90_fwd_tile_smem_bytes(128, 128, False, 72, 256) == 226304
+    inputs = make_inputs(device_arch=90, head_dim=128, head_dim_v=256)
+    config = select_fwd_config(inputs._replace(requested_tile_m=128, requested_tile_n=128))
+    assert sm90_fwd_smem_bytes(config, inputs) == 230400
+    # At (8, 256) with (128, 176), O ends 50176 bytes past sP: the struct is padded to hold it
+    # (196608 bytes without O), which takes it over 227 KiB.
+    assert sm90_fwd_tile_smem_bytes(128, 176, True, 8, 256) == 246784
+    with pytest.raises(ValueError, match="needs 246784 bytes of shared memory"):
+        select_fwd_config(
+            make_inputs(device_arch=90, head_dim=8, head_dim_v=256)._replace(
+                requested_tile_m=128, requested_tile_n=176, requested_mma_pv_is_rs=True
+            )
+        )
+
+
+# Boundaries measured on H100: these tiles launch, one step wider fails with
+# CUDA_LAUNCH_INVALID_CONFIG unless rejected here.
+@pytest.mark.parametrize(
+    ("d", "fits", "over", "over_bytes"),
+    [
+        (256, (128, 80), (128, 96), 263168),
+        (256, (128, 80), (128, 128), 328704),
+        (256, (64, 96), (64, 112), 263168),
+        (192, (128, 112), (128, 128), 246784),
+        (192, (64, 128), (64, 160), 271360),
+    ],
+)
+def test_sm90_fwd_rejects_tile_over_shared_memory(d, fits, over, over_bytes):
+    inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=d)
+    tm, tn = fits
+    config = select_fwd_config(inputs._replace(requested_tile_m=tm, requested_tile_n=tn))
+    assert (config.tile_m, config.tile_n) == fits
+    validate_fwd_config(config, inputs)
+    tm, tn = over
+    with pytest.raises(ValueError, match=f"needs {over_bytes} bytes of shared memory"):
+        select_fwd_config(inputs._replace(requested_tile_m=tm, requested_tile_n=tn))

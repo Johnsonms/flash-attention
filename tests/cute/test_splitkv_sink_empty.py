@@ -29,8 +29,9 @@ USE_FAKE_TENSOR = os.environ.get("FLASH_ATTENTION_FAKE_TENSOR") == "1"
 )
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_splitkv_sink_on_empty_tile(backend, hq, hkv, sq, packed, monkeypatch):
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("B200 regression")
+    cap = torch.cuda.get_device_capability()
+    if cap != (10, 0) and not (cap[0] == 9 and backend == "dense"):
+        pytest.skip("B200 regression; dense also runs on SM90")
     monkeypatch.setenv("FLASH_ATTENTION_SM100_BACKEND", "standard")
     monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", "1")
     device, dtype = "cuda", torch.bfloat16

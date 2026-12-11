@@ -52,7 +52,7 @@ from cutlass.cute import FastDivmodDivisorV2
 
 from flash_attn.cute.flash_fwd import FlashAttentionForwardBase
 from flash_attn.cute.utils import AuxData
-from flash_attn.cute.config import Sm90Registers
+from flash_attn.cute.config import Sm90Registers, round_up
 
 
 class FlashAttentionForwardSm90(FlashAttentionForwardBase):
@@ -437,6 +437,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sQV_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sQV], 1024]
         cosize_sP = cute.cosize(self.sP_layout) if const_expr(self.sP_layout is not None) else 0
         sP_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sP], 1024]
+        # The epilogue writes O at sQ's address. With Q_in_regs=False (the interface's layout),
+        # O may run past sQ into sK and sP, which are no longer read by then: every MMA thread
+        # has waited for its last GEMM before the epilogue barrier, and each CTA processes a
+        # single tile, so no later load lands in sK. O must still end inside the allocation, so
+        # pad the end of the struct when O reaches past sP. (Q_in_regs=True, where Q and V share
+        # sQ, is not covered by this argument; the interface never selects it.)
+        element_bytes = self.dtype.width // 8
+        sQ_bytes = (
+            cosize_sQV if const_expr(self.Q_in_regs) else q_storage_elems
+        ) * element_bytes
+        sK_bytes, sP_bytes = cute.cosize(self.sK_layout) * element_bytes, cosize_sP * element_bytes
+        bytes_from_sQ = round_up(round_up(sQ_bytes, 1024) + sK_bytes, 1024) + sP_bytes
+        # vLLM fork: O may be wider than the operands (native FP8 writes a 16-bit O).
+        sO_bytes = cute.cosize(self.sO_layout) * (self.o_dtype.width // 8)
+        cosize_sO_tail = max(0, sO_bytes - bytes_from_sQ + element_bytes - 1) // element_bytes
+        sO_tail_struct = cute.struct.MemRange[self.dtype, cosize_sO_tail]
         # 1 stage * 2 for Q pipeline (full + empty), self.num_stages*2 for K, self.num_stages*2 for V,
         mbar_ptr_Q_struct = cute.struct.MemRange[cutlass.Int64, 1 * 2]
         mbar_ptr_K_struct = cute.struct.MemRange[
@@ -515,6 +531,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             sQ: sQ_struct
             sK: sK_struct
             sP: sP_struct
+            sO_tail: sO_tail_struct
 
         if const_expr(self.single_qk_wg):
             # Per-row softmax stats exchanged between the MMA WGs: 2 slots alternating by n_block
@@ -546,6 +563,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             sQ: sQV_struct
             sK: sK_struct
             sP: sP_struct
+            sO_tail: sO_tail_struct
 
         return SharedStorageQKV if const_expr(not self.Q_in_regs) else SharedStorageSharedQV
 
@@ -1303,6 +1321,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             window_size_right,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
             num_splits=num_splits,
+            kv_bounds=getattr(self.mask_mod, "__kv_bounds__", None),
+            aux_tensors=aux_data.tensors,
         )
         # The n_block range is shared by all CTAs of a K/V multicast cluster: it is the range
         # of the cluster's combined (tile_m * kv_cluster_m)-row block.

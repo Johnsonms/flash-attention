@@ -71,6 +71,7 @@ from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.flash_fwd_sm100 import DescaleTensors
 import flash_attn.cute.blackwell_helpers as fa_sm100_utils
+import flash_attn.cute.pipeline as pipeline_custom
 from flash_attn.cute.softmax import SoftmaxSm100, apply_learnable_sink, load_learnable_sink
 from flash_attn.cute.tile_scheduler import (
     SchedulerState,
@@ -83,6 +84,12 @@ from flash_attn.cute.tile_scheduler import (
     ParamsBase,
 )
 from flash_attn.cute.named_barrier import NamedBarrierFwdSm100_MLA2CTA
+from flash_attn.cute.tensormap_utils import (
+    acquire_tensormap,
+    bound_rows,
+    cta_tensormap_slot,
+    paged_tail_rows,
+)
 
 
 class FlashAttentionMLAForward1CtaSm100:
@@ -585,11 +592,17 @@ class FlashAttentionMLAForward1CtaSm100:
         learnable_sink: Optional[cute.Tensor] = None,  # (h,)
         # Sparse-training O residual (2CTA only); accepted for signature parity.
         mOlo: Optional[cute.Tensor] = None,
+        tensormap_workspace: Optional[cute.Tensor] = None,  # (num_ctas, 16) Int64, TMA pages
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
         # fmt: on
         self.has_learnable_sink = learnable_sink is not None
+        # TMA pages: bound the V loads of a sequence's last, partially used page by its used
+        # rows (see load), so rows past seqlen_k arrive zero-filled.
+        self.bound_paged_V = self.use_tma_KV and mPageTable is not None
+        if const_expr(self.bound_paged_V):
+            assert tensormap_workspace is not None, "TMA pages need a tensormap workspace"
         # sparse training: bf16 rounding residual of O, for the backward's dpsum
         assert mOlo is None or not self.is_split_kv, "mOlo is not supported with split-KV"
         assert (mIndexTopk is not None) == self.is_topk_gather, (
@@ -1054,6 +1067,8 @@ class FlashAttentionMLAForward1CtaSm100:
             mIndexTopk,
             descale_tensors,
             learnable_sink,
+            mV if const_expr(self.bound_paged_V) else None,
+            tensormap_workspace if const_expr(self.bound_paged_V) else None,
             tma_atom_Q,
             tma_atom_Qv,
             tma_atom_K,
@@ -1107,6 +1122,8 @@ class FlashAttentionMLAForward1CtaSm100:
         mIndexTopk: Optional[cute.Tensor],
         descale_tensors,
         learnable_sink: Optional[cute.Tensor],
+        mV_gmem: Optional[cute.Tensor],
+        tensormap_workspace: Optional[cute.Tensor],
         tma_atom_Q: Optional[cute.CopyAtom],
         tma_atom_Qv: cute.CopyAtom,
         tma_atom_K: Optional[cute.CopyAtom],
@@ -1145,7 +1162,8 @@ class FlashAttentionMLAForward1CtaSm100:
         storage = smem.allocate(SharedStorage)
 
         # ==== TMEM stuff ====
-        tmem_alloc_barrier = pipeline.NamedBarrier(
+        # TMEM handoffs span warp-role branches, so all waits and arrivals must be unaligned.
+        tmem_alloc_barrier = pipeline_custom.NamedBarrier(
             barrier_id=int(NamedBarrierFwdSm100_MLA2CTA.TmemPtr),
             num_threads=self.num_mma_threads + self.num_softmax_threads + self.num_epilogue_threads,
         )
@@ -1396,6 +1414,8 @@ class FlashAttentionMLAForward1CtaSm100:
                 SeqlenInfoCls,
                 num_splits,
                 tile_scheduler=tile_scheduler,
+                mV_gmem=mV_gmem,
+                tensormap_workspace=tensormap_workspace,
             )
 
         if const_expr(self.use_cpasync_load_KV):
@@ -1427,7 +1447,7 @@ class FlashAttentionMLAForward1CtaSm100:
                 cute.arch.setmaxregister_decrease(self.num_regs_mma)
             # ==== Allocate TMEM ====
             tmem.allocate(self.tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.mma(
                 sQst,
@@ -1455,13 +1475,13 @@ class FlashAttentionMLAForward1CtaSm100:
                 tile_scheduler=tile_scheduler,
             )
             tmem.relinquish_alloc_permit()
-            tmem_alloc_barrier.arrive_and_wait()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem.free(tmem_ptr)
 
         if warp_idx in self.softmax_warp_indices:
             if const_expr(self.num_regs_softmax > self.num_regs_per_thread):
                 cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.softmax_loop(
                 softmax_scale_log2,
@@ -1482,7 +1502,7 @@ class FlashAttentionMLAForward1CtaSm100:
                 descale_tensors,
                 tile_scheduler=tile_scheduler,
             )
-            tmem_alloc_barrier.arrive()
+            tmem_alloc_barrier.arrive_unaligned()
 
         if warp_idx in self.epilogue_warp_indices:
             if const_expr(self.num_regs_epilogue < self.num_regs_per_thread):
@@ -1490,7 +1510,7 @@ class FlashAttentionMLAForward1CtaSm100:
             elif const_expr(self.num_regs_epilogue > self.num_regs_per_thread):
                 cute.arch.setmaxregister_increase(self.num_regs_epilogue)
 
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.correction_loop(
                 softmax_scale_log2,
@@ -1515,7 +1535,7 @@ class FlashAttentionMLAForward1CtaSm100:
                 learnable_sink=learnable_sink,
                 mOlo=mOlo,
             )
-            tmem_alloc_barrier.arrive()
+            tmem_alloc_barrier.arrive_unaligned()
 
     @cute.jit
     def clc_scheduler_warp(
@@ -1569,6 +1589,8 @@ class FlashAttentionMLAForward1CtaSm100:
         SeqlenInfoCls: Callable,
         num_splits: Int32,
         tile_scheduler: TileSchedulerProtocol,
+        mV_gmem: Optional[cute.Tensor] = None,
+        tensormap_workspace: Optional[cute.Tensor] = None,
     ):
         # ==== Load warp ====
         # Description: loads tiles of Q, Qv, K (gathered phases), V0, V1 via TMA
@@ -1592,6 +1614,21 @@ class FlashAttentionMLAForward1CtaSm100:
 
         tidx = cute.arch.thread_idx()[0] % self.num_load_threads
 
+        # TMA pages (page_size == tile_n): a box loads the whole page, also the rows past
+        # seqlen_k in the last, partially used one. Their scores are masked, but P = 0 times a
+        # NaN V row is NaN. The last page's V loads go through this CTA's copy of the V
+        # descriptor with the rows extent cut at the page's used rows, so those rows arrive
+        # zero-filled (as the ragged V loads of FlashAttentionForwardSm100). Only V needs it:
+        # masking selects -inf over the NaN scores of the rope rows.
+        tensormap_manager = tensormap_V_gmem = v_desc_ptr = None
+        v_desc_rows = Int32(0)  # the rows extent the CTA's V descriptor copy holds (0: none)
+        if const_expr(self.bound_paged_V):
+            tensormap_manager, tensormap_V_gmem, v_desc_ptr = cta_tensormap_slot(
+                tensormap_workspace
+            )
+            tensormap_manager.init_tensormap_from_atom(tma_atom_V, tensormap_V_gmem, self.load_warp_id)
+            tensormap_manager.fence_tensormap_initialization()
+
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
             m_block, head_idx, batch_idx, split_idx = self._tile_coords(
@@ -1612,6 +1649,19 @@ class FlashAttentionMLAForward1CtaSm100:
             # still writes LSE = -inf so the combine kernel can ignore this split.
             has_work = block_info.has_kv_work(n_block_min, n_block_max)
             if has_work:
+                tail_start = Int32(0)
+                tail_rows = Int32(0)
+                if const_expr(self.bound_paged_V):
+                    tail_start, tail_rows = paged_tail_rows(seqlen.seqlen_k, mV_gmem.shape[0])
+                    if n_block_max * self.tile_n <= tail_start:
+                        tail_rows = mV_gmem.shape[0]  # this split ends before the last page
+                    if tail_rows < mV_gmem.shape[0] and tail_rows != v_desc_rows:
+                        v_desc_rows = tail_rows
+                        tensormap_manager.update_tensormap(
+                            (bound_rows(mV_gmem, tail_rows, mode=0),), (tma_atom_V,),
+                            (tensormap_V_gmem,), self.load_warp_id, (None,),
+                        )
+                        acquire_tensormap(tensormap_manager, tensormap_V_gmem)
 
                 if const_expr(self.cpasync_staging_sync):
                     # Q staging aliases sK's first half and K is written by the cp.async warp
@@ -1781,15 +1831,19 @@ class FlashAttentionMLAForward1CtaSm100:
                         n_block = n_block_first - i
                         block = self._get_block_idx(n_block, mPageTable_cur)
                         producer_state_K = load_K(producer_state_K, block=block)
-                        producer_state_V = load_V(producer_state_V, block=block, split=0)
-                        producer_state_V = load_V(producer_state_V, block=block, split=1)
+                        producer_state_V = self._load_V_block(
+                            load_V, producer_state_V, block, n_block, tail_start, tail_rows,
+                            mV_gmem, v_desc_ptr,
+                        )
                 else:
                     # no rope part: only V, both dv splits per n_block
                     for i in cutlass.range(num_n_blocks_load, unroll=1):
                         n_block = n_block_first - i
                         block = self._get_block_idx(n_block, mPageTable_cur)
-                        producer_state_V = load_V(producer_state_V, block=block, split=0)
-                        producer_state_V = load_V(producer_state_V, block=block, split=1)
+                        producer_state_V = self._load_V_block(
+                            load_V, producer_state_V, block, n_block, tail_start, tail_rows,
+                            mV_gmem, v_desc_ptr,
+                        )
 
             # Advance to next tile
             work_tile = tile_scheduler.advance_to_next_work()
@@ -1833,6 +1887,31 @@ class FlashAttentionMLAForward1CtaSm100:
         return n_block if const_expr(mPageTable_cur is None) else mPageTable_cur[n_block]
 
     @cute.jit
+    def _load_V_block(
+        self,
+        load_V: Callable,
+        producer_state: pipeline.PipelineState,
+        block: Int32,
+        n_block: Int32,
+        tail_start: Int32,
+        tail_rows: Int32,
+        mV_gmem: Optional[cute.Tensor],
+        v_desc_ptr: Optional[cute.Pointer],
+    ):
+        """Both dv splits of one V block; a TMA page's partial last page through the bounded
+        descriptor (see load)."""
+        in_tail = False
+        if const_expr(self.bound_paged_V):
+            in_tail = n_block * self.tile_n >= tail_start and tail_rows < mV_gmem.shape[0]
+        if in_tail:
+            producer_state = load_V(producer_state, block=block, split=0, tma_desc_ptr=v_desc_ptr)
+            producer_state = load_V(producer_state, block=block, split=1, tma_desc_ptr=v_desc_ptr)
+        else:
+            producer_state = load_V(producer_state, block=block, split=0)
+            producer_state = load_V(producer_state, block=block, split=1)
+        return producer_state
+
+    @cute.jit
     def load_inner(
         self,
         tma_atom: cute.CopyAtom,
@@ -1842,6 +1921,7 @@ class FlashAttentionMLAForward1CtaSm100:
         producer_state: pipeline.PipelineState,
         block: Optional[Int32] = None,
         split: Optional[Int32] = None,
+        tma_desc_ptr: Optional[cute.Pointer] = None,
     ):
         if const_expr(split is not None):
             tXgX = tXgX[(None, split, None)]
@@ -1853,7 +1933,10 @@ class FlashAttentionMLAForward1CtaSm100:
             tXsX = tXsX[(None, stage)]
         load_pipeline.producer_acquire(producer_state)
         tma_bar_ptr = load_pipeline.producer_get_barrier(producer_state)
-        cute.copy(tma_atom, tXgX, tXsX, tma_bar_ptr=tma_bar_ptr)
+        if const_expr(tma_desc_ptr is not None):
+            cute.copy(tma_atom, tXgX, tXsX, tma_bar_ptr=tma_bar_ptr, tma_desc_ptr=tma_desc_ptr)
+        else:
+            cute.copy(tma_atom, tXgX, tXsX, tma_bar_ptr=tma_bar_ptr)
         producer_state.advance()
         return producer_state
 
@@ -3563,3 +3646,7 @@ class FlashAttentionMLAForward1CtaSm100:
                     (tOrO_t2r_frg[j], tOrO_t2r_frg[j + 1]), (scale, scale)
                 )
             cute.copy(thr_tmem_store, tOrO_t2r_frg, tOtO_r2t_cur)
+        # The callers release this O stage to the MMA warp right after the rescale: wait
+        # for the stores (tcgen05.wait::st) first, so the next P @ V starts from the
+        # rescaled O. Same as correction_rescale in flash_fwd_mla_sm100.py.
+        cute.arch.fence_view_async_tmem_store()
