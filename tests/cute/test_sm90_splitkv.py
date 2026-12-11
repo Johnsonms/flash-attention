@@ -456,7 +456,9 @@ def test_sm90_split_cuda_graph_replay_shorter_lengths():
     q, k, v = rand(b, 1, h, 128), rand(b, max_k, hk, 128), rand(b, max_k, hk, 128)
     used_k = torch.full((b,), max_k, device="cuda", dtype=torch.int32)
     with selected_config() as sel:
-        _flash_attn_fwd(q, k, v, seqused_k=used_k, num_splits=8)  # compile outside the capture
+        # Compile outside the capture, with the captured call's arguments (return_lse is in the
+        # compile key).
+        _flash_attn_fwd(q, k, v, seqused_k=used_k, num_splits=8, return_lse=True)
     if is_fake_mode():
         return
     assert_split(sel, 8)
