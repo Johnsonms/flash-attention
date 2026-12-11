@@ -85,6 +85,7 @@ _UNSUPPORTED = [
     # A tensor (device) max_seqlen_q is no host bound.
     ({**_VARLEN_PAGED, "has_max_seqlen_q_hint": False}, "max_seqlen_q == 1"),
     ({"dtype": "torch.float8_e4m3fn"}, "dtype"),
+    ({"mxfp8_path": "qk"}, "MXFP8 block scales"),
     ({"head_dim": 192, "head_dim_v": 128}, "head dimensions"),
     ({"num_heads": 66, "num_heads_kv": 2}, "GQA ratio"),
     ({"page_size": 64}, "page size must be a multiple of 128"),
@@ -243,6 +244,28 @@ def test_per_sequence_splits(changes, per_sequence, num_splits):
     assert (needs_split_metadata(config, inputs), config.num_splits) == (
         per_sequence, num_splits
     )
+
+
+@pytest.mark.parametrize(
+    "changes,splits,prepare",
+    [
+        ({}, 1, False),
+        ({"requested_num_splits": 8}, 8, True),
+        ({"window_size_left": 3840}, 1, False),
+        ({"window_size_left": 3841}, 19, True),
+        ({"has_cu_seqlens_q": True, "total_q": 1}, 5, True),
+        ({"batch_size": 4, "total_q": 4}, 5, True),
+    ],
+)
+def test_windowed_decode_splits(changes, splits, prepare):
+    inputs = decode(**(dict(
+        batch_size=8, total_q=8, num_heads=16, num_heads_kv=8, page_size=128,
+        max_seqlen_k=16448, seqlen_k_capacity=32768, has_seqused_k=True,
+        local=True, window_size_left=1023, window_size_right=0,
+    ) | changes))
+    config = select_fwd_config(inputs)
+    assert config.use_swapab
+    assert (config.num_splits, needs_split_metadata(config, inputs)) == (splits, prepare)
 
 
 def swapab_grid_shape(num_heads_kv: int, batch: int, num_splits: int, split_major: bool):
