@@ -172,6 +172,11 @@ def test_window_offsets_backward(window, sq, sk):
         assert all(t.abs().max().item() == 0 for t in got)
 
 
+@pytest.mark.skip(
+    reason="vLLM fork: causal and the window compose with a mask_mod instead of being ignored "
+    "(sparse MLA prefill passes causal=True with a mask_mod; R-SWA relies on the causal block "
+    "skip); test_window_normalization.py::test_mask_mod_keeps_causal_window pins the fork rule"
+)
 @pytest.mark.parametrize("window", [(-2, -3), (3, -2), (5, 5)], ids=str)
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)
 def test_window_ignored_with_mask_mod_forward_and_backward(window):
