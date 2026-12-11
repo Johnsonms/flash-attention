@@ -1698,6 +1698,8 @@ def _flash_attn_fwd(
             "SM90 SplitKV uses a fixed split count and does not support dynamic "
             "split counts or virtual batch reordering"
         )
+    # The CUDA and shape scans below are for metadata not built here.
+    metadata_built_here = use_dynamic_varlen or prepare_split_metadata
     if use_dynamic_varlen:
         # The dynamic scheduler computes tile counts on device and resets its semaphore at exit:
         # no prepare kernel is needed. Allocate a zeroed semaphore per call; callers can reuse
@@ -1741,19 +1743,20 @@ def _flash_attn_fwd(
         virtual_batch_idx = scheduler_metadata.virtual_batch_idx_ptr
         num_nheads_in_l2 = scheduler_metadata.num_nheads_in_l2_ptr
         tile_count_semaphore = scheduler_metadata.tile_count_semaphore
-        assert all(
-            t is None or t.is_cuda
-            for t in scheduler_metadata
-        ), "scheduler metadata must be on CUDA device"
-        assert all(
-            t is None or t.shape == (batch_size,)
-            for t in (
-                num_m_blocks,
-                num_splits_dynamic,
-                virtual_batch_idx,
-                num_nheads_in_l2,
-            )
-        ), "these scheduler metadata tensors must have shape (batch_size,)"
+        if not metadata_built_here:
+            assert all(
+                t is None or t.is_cuda
+                for t in scheduler_metadata
+            ), "scheduler metadata must be on CUDA device"
+            assert all(
+                t is None or t.shape == (batch_size,)
+                for t in (
+                    num_m_blocks,
+                    num_splits_dynamic,
+                    virtual_batch_idx,
+                    num_nheads_in_l2,
+                )
+            ), "these scheduler metadata tensors must have shape (batch_size,)"
         if tile_count_semaphore is not None:
             assert tile_count_semaphore.shape == (1,), "semaphore must have size 1"
             assert tile_count_semaphore.dtype == torch.int32, "semaphore must be int32"
