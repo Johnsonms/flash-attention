@@ -44,6 +44,12 @@ def assert_close_to_reference(out, ref):
         # Main: O ran past the end of shared memory at the default (192, 128), an illegal
         # address. The allocation is now padded to hold O.
         (64, 192),
+        # Main: ptxas out of registers (tile_m 192) or a launch failure (shared memory). The
+        # tile now comes from the head_dim_v row.
+        (64, 256),
+        (96, 192),
+        (96, 256),
+        (192, 256),
     ],
 )
 @maybe_fake_tensor_mode(USE_FAKE_TENSOR)

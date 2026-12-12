@@ -271,7 +271,12 @@ def select_sm90_tile(
 
     When sparse_block_size_q is set, tile_m must divide it. For head_dim <= 96 the
     optimal tile_m=192 is used when compatible, otherwise we fall back to 128.
+
+    The rows are tuned for head_dim_v == head_dim. A wider V takes the row of its own width:
+    sV and the O accumulator grow with head_dim_v, and the head_dim row's tile can run out of
+    shared memory or registers. validate_fwd_config rejects a tile that still does not fit.
     """
+    head_dim = max(head_dim, head_dim_v)
     if head_dim <= 64:
         # C++: 192×192 non-causal, 192×128 causal/local.
         # Python: 192×128 RS+OL is consistently best across seqlens.

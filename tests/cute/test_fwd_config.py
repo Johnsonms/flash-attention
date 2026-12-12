@@ -1279,3 +1279,42 @@ def test_sm90_fwd_smem_counts_o_end():
     )
     with pytest.raises(ValueError, match="needs 246784 bytes of shared memory"):
         select_fwd_config(inputs)
+
+
+@pytest.mark.parametrize(
+    "masking",
+    [{}, dict(causal=True), dict(local=True, window_size_left=256, window_size_right=0)],
+    ids=["none", "causal", "local"],
+)
+def test_sm90_default_fwd_tile_fits_for_any_head_dims(masking):
+    # The tile table is keyed on the wider of head_dim and head_dim_v; head_dim_v can be
+    # anything the interface admits.
+    for d in range(8, 257, 8):
+        for dv in range(8, 257, 8):
+            inputs = make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **masking)
+            config = select_fwd_config(inputs)
+            smem = sm90_fwd_tile_smem_bytes(
+                config.tile_m, config.tile_n, config.mma_pv_is_rs, d, dv
+            )
+            assert smem <= SM90_SMEM_BYTES, (d, dv, config)
+            # tile_m 192 runs out of registers for the O accumulator above head_dim_v 192.
+            assert config.tile_m < 192 or max(d, dv) <= 96, (d, dv, config)
+            validate_fwd_config(config, inputs)
+
+
+# H100 on main: (64, 256) and (96, 256) failed in ptxas (tile_m 192), (96, 192) and (192, 256)
+# failed at launch (shared memory); (64, 128) and (96, 128) ran with the head_dim row's tile.
+@pytest.mark.parametrize(
+    ("d", "dv", "tile"),
+    [
+        (64, 128, (128, 128)),
+        (96, 128, (128, 128)),
+        (96, 192, (128, 112)),
+        (64, 256, (128, 80)),
+        (96, 256, (128, 80)),
+        (192, 256, (128, 80)),
+    ],
+)
+def test_sm90_default_fwd_tile_for_wider_v(d, dv, tile):
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=d, head_dim_v=dv))
+    assert (config.tile_m, config.tile_n) == tile
