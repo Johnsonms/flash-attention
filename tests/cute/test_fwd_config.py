@@ -28,6 +28,8 @@ from flash_attn.cute.config import (
     sm100_fwd_smem_bytes,
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
+    SM90_SMEM_BYTES,
+    sm90_fwd_tile_smem_bytes,
     validate_fwd_config,
 )
 
@@ -1269,3 +1271,17 @@ def test_fwd_compile_key_config_is_the_cached_codegen_config(config):
         expected = replace(expected, use_dynamic_varlen=False)
     assert interface._fwd_compile_key_config(config) == expected
     assert interface._fwd_compile_key_config(config) is interface._fwd_compile_key_config(config)
+
+
+# H100: at head dim 256, (128, 80) launches; (128, 128) failed at launch (cudaErrorInvalidValue).
+@pytest.mark.parametrize(("tile", "smem_bytes"), [((128, 80), 230400), ((128, 128), 328704)])
+def test_sm90_fwd_rejects_tile_over_shared_memory(tile, smem_bytes):
+    inputs = make_inputs(device_arch=90, **_HD256)
+    inputs = inputs._replace(requested_tile_m=tile[0], requested_tile_n=tile[1])
+    assert sm90_fwd_tile_smem_bytes(*tile, True, 256, 256) == smem_bytes
+    if smem_bytes <= SM90_SMEM_BYTES:
+        config = select_fwd_config(inputs)
+        assert (config.tile_m, config.tile_n, config.mma_pv_is_rs) == (*tile, True)
+    else:
+        with pytest.raises(ValueError, match=f"needs {smem_bytes} bytes of shared memory"):
+            select_fwd_config(inputs)
