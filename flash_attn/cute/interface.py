@@ -2412,7 +2412,7 @@ def _flash_attn_fwd(
 
     if not fake_mode:
         q_call, k_call, v_call, qv_call = [
-            t.detach() if t is not None else None
+            t.detach() if t is not None and t.requires_grad else t
             for t in (q, k, v, qv)
         ]
         if qk_blockscaled:
@@ -2428,7 +2428,7 @@ def _flash_attn_fwd(
             # workaround to K/V only (the compiled kernel takes them as uint8).
             k_call = k_call.view(torch.uint8)
             v_call = v_call.view(torch.uint8)
-        out_call = out.detach()
+        out_call = out.detach() if out.requires_grad else out
         if out_call.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             out_call = out_call.view(torch.uint8)
         descale_tensors = (
