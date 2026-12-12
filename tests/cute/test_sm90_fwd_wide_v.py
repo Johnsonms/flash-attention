@@ -19,12 +19,26 @@ def reference(q, k, v, causal):
 
 
 # (64, 192): O used to end past the shared-memory allocation, an illegal address on H100.
-@pytest.mark.parametrize(("d", "dv", "causal"), [(64, 192, False), (64, 192, True)])
-def test_sm90_fwd_wide_v(d, dv, causal):
+# (64, 256), (192, 256): the head_dim row's tile ran out of registers or shared memory.
+# (64, 96) paged with page size 128 keeps the head_dim row's tile_n 128 (paged TMA).
+@pytest.mark.parametrize(
+    ("d", "dv", "causal", "page_size"),
+    [(64, 192, False, None), (64, 192, True, None), (64, 256, False, None),
+     (192, 256, False, None), (64, 96, False, 128)],
+)
+def test_sm90_fwd_wide_v(d, dv, causal, page_size):
     torch.manual_seed(0)
     q, k = (torch.randn(2, 1024, 4, d, device="cuda", dtype=torch.bfloat16) for _ in range(2))
     v = torch.randn(2, 1024, 4, dv, device="cuda", dtype=torch.bfloat16)
-    out = _flash_attn_fwd(q, k, v, causal=causal)[0]
+    paged = {}
+    if page_size is not None:  # batch-major pages in order
+        num_pages = 2 * 1024 // page_size
+        paged = dict(
+            page_table=torch.arange(num_pages, device="cuda", dtype=torch.int32).view(2, -1),
+            seqused_k=torch.full((2,), 1024, device="cuda", dtype=torch.int32),
+        )
+    kv = [x.reshape(-1, page_size, *x.shape[2:]) if paged else x for x in (k, v)]
+    out = _flash_attn_fwd(q, *kv, causal=causal, **paged)[0]
     ref = reference(q, k, v, causal)
     # No worse than twice the BF16 rounding of the reference.
     ref_err = (ref.to(out.dtype).float() - ref).abs().max().item()

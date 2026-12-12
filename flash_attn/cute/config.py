@@ -263,6 +263,7 @@ def select_sm90_tile(
     is_causal: bool,
     is_local: bool,
     sparse_block_size_q: int | None,
+    keep_head_dim_row: bool = False,
 ) -> tuple[int, int, bool, bool]:
     """Return (tile_m, tile_n, mma_pv_is_rs, intra_wg_overlap) for SM90 forward.
 
@@ -271,7 +272,15 @@ def select_sm90_tile(
 
     When sparse_block_size_q is set, tile_m must divide it. For head_dim <= 96 the
     optimal tile_m=192 is used when compatible, otherwise we fall back to 128.
+
+    The rows are tuned for head_dim_v == head_dim. A wider V takes the row of its own width:
+    sV and the O accumulator grow with head_dim_v, and the head_dim row's tile can run out of
+    shared memory or registers. keep_head_dim_row (block-sparse and paged calls) keeps the
+    head_dim row: the KV block must be a multiple of tile_n, and paged TMA needs
+    page_size == tile_n. validate_fwd_config rejects a tile that does not fit.
     """
+    if not keep_head_dim_row:
+        head_dim = max(head_dim, head_dim_v)
     if head_dim <= 64:
         # C++: 192×192 non-causal, 192×128 causal/local.
         # Python: 192×128 RS+OL is consistently best across seqlens.
@@ -819,6 +828,7 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.causal,
                 inputs.local,
                 inputs.sparse_q_block_size,
+                keep_head_dim_row=inputs.use_block_sparsity or inputs.page_size is not None,
             )
         case 12:
             tile_n = 64 if inputs.head_dim > 64 else 128
