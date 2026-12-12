@@ -2335,7 +2335,13 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         if capacity == 9 and inputs.is_sm90_native_fp8 and not config.mma_pv_is_rs:
             raise ValueError("SM90 native FP8 requires mma_pv_is_rs=True")
-        if capacity == 9:
+        # vLLM fork: the native FP8 forward and head_dim 512 have their own storage layout,
+        # which sm90_fwd_tile_smem_bytes (16-bit operands, two stages) does not model.
+        if (
+            capacity == 9
+            and not inputs.is_sm90_native_fp8
+            and max(inputs.head_dim, inputs.head_dim_v) <= 256
+        ):
             smem_bytes = sm90_fwd_tile_smem_bytes(
                 config.tile_m,
                 config.tile_n,
