@@ -1265,3 +1265,17 @@ def test_sm90_fwd_rejects_tile_over_shared_memory(tile, smem_bytes):
     else:
         with pytest.raises(ValueError, match=f"needs {smem_bytes} bytes of shared memory"):
             select_fwd_config(inputs)
+
+
+def test_sm90_fwd_smem_counts_o_end():
+    # The epilogue writes O at sQ's address; O may run over sK and sP, which are no longer read
+    # by then. At (72, 256) with (128, 128), O ends inside sP.
+    assert sm90_fwd_tile_smem_bytes(128, 128, False, 72, 256) == 226304
+    # At (8, 256) with (128, 176) and RS, O ends 50176 bytes past sK: the struct is padded to
+    # hold it (196608 bytes without O), which takes it over 227 KiB.
+    assert sm90_fwd_tile_smem_bytes(128, 176, True, 8, 256) == 246784
+    inputs = make_inputs(device_arch=90, head_dim=8, head_dim_v=256)._replace(
+        requested_tile_m=128, requested_tile_n=176, requested_mma_pv_is_rs=True
+    )
+    with pytest.raises(ValueError, match="needs 246784 bytes of shared memory"):
+        select_fwd_config(inputs)

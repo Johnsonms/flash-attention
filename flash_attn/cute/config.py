@@ -3616,23 +3616,28 @@ def sm90_fwd_tile_smem_bytes(
 ) -> int:
     """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
 
-    As the interface builds it: num_stages=2, Q_in_regs=False, 2-byte elements.
+    As the interface builds it: num_stages=2, Q_in_regs=False, 2-byte elements. The epilogue
+    writes O at sQ's address; when O ends past sP, the struct is padded to hold it.
     """
     element_bytes = 2  # FP16 / BF16
     num_stages = 2
     tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
-    buffers = (  # (bytes, alignment)
-        (8 * 2, 8),  # Q mbarriers
-        (8 * 2 * num_stages, 8),  # K mbarriers
-        (8 * 2 * num_stages, 8),  # V mbarriers
-        (tile_n * tile_hdimv * num_stages * element_bytes, 1024),  # sV
-        (tile_m * tile_hdim * element_bytes, 1024),  # sQ
-        (tile_n * tile_hdim * num_stages * element_bytes, 1024),  # sK
-        (0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),  # sP
+    buffers = (  # (name, bytes, alignment)
+        ("mbar_Q", 8 * 2, 8),
+        ("mbar_K", 8 * 2 * num_stages, 8),
+        ("mbar_V", 8 * 2 * num_stages, 8),
+        ("sV", tile_n * tile_hdimv * num_stages * element_bytes, 1024),
+        ("sQ", tile_m * tile_hdim * element_bytes, 1024),
+        ("sK", tile_n * tile_hdim * num_stages * element_bytes, 1024),
+        ("sP", 0 if mma_pv_is_rs else tile_m * tile_n * element_bytes, 1024),
     )
-    total = 0
-    for size, align in buffers:
-        total = round_up(total, align) + size
+    total = sQ_offset = 0
+    for name, size, align in buffers:
+        total = round_up(total, align)
+        if name == "sQ":
+            sQ_offset = total
+        total += size
+    total = max(total, sQ_offset + tile_m * tile_hdimv * element_bytes)  # O's end
     return round_up(total, 1024)  # the struct's size is a multiple of its alignment
 
 
