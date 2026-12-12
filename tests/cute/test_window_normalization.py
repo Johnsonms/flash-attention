@@ -29,4 +29,5 @@ def test_mask_mod_keeps_causal_window():
     # both), so the window is normalized as without one instead of being passed through.
     mask_mod = object()
     assert _resolve_causal_local_window(True, -1, 0, mask_mod) == (True, False, None, None)
-    assert _resolve_causal_local_window(False, 3, -2, mask_mod) == (False, True, 3, None)
+    # -2 is an offset (only -1 means unbounded), with or without a mask_mod.
+    assert _resolve_causal_local_window(False, 3, -2, mask_mod) == (False, True, 3, -2)
