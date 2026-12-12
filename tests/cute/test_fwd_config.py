@@ -1279,3 +1279,23 @@ def test_sm90_fwd_smem_counts_o_end():
     )
     with pytest.raises(ValueError, match="needs 246784 bytes of shared memory"):
         select_fwd_config(inputs)
+
+
+_SPARSE_128 = dict(use_block_sparsity=True, sparse_q_block_size=128, sparse_kv_block_size=128)
+
+
+# H100 on main: (64, 256) failed in ptxas (tile_m 192), (96, 192) and (192, 256) at launch (shared
+# memory); (64, 128) ran with the slower head_dim row's tile. Block sparsity keeps the head_dim row.
+@pytest.mark.parametrize(
+    ("d", "dv", "changes", "tile"),
+    [
+        (64, 128, {}, (128, 128)),
+        (96, 192, {}, (128, 112)),
+        (64, 256, {}, (128, 80)),
+        (192, 256, {}, (128, 80)),
+        (128, 192, _SPARSE_128, (128, 128)),
+    ],
+)
+def test_sm90_default_fwd_tile_for_wider_v(d, dv, changes, tile):
+    config = select_fwd_config(make_inputs(device_arch=90, head_dim=d, head_dim_v=dv, **changes))
+    assert (config.tile_m, config.tile_n) == tile

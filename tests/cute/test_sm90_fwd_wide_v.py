@@ -19,7 +19,11 @@ def reference(q, k, v, causal):
 
 
 # (64, 192): O used to end past the shared-memory allocation, an illegal address on H100.
-@pytest.mark.parametrize(("d", "dv", "causal"), [(64, 192, False), (64, 192, True)])
+# (64, 256), (192, 256): the head_dim row's tile ran out of registers or shared memory.
+@pytest.mark.parametrize(
+    ("d", "dv", "causal"),
+    [(64, 192, False), (64, 192, True), (64, 256, False), (192, 256, False)],
+)
 def test_sm90_fwd_wide_v(d, dv, causal):
     torch.manual_seed(0)
     q, k = (torch.randn(2, 1000, 4, d, device="cuda", dtype=torch.bfloat16) for _ in range(2))
