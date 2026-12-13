@@ -4221,6 +4221,8 @@ def _compile_fwd_combine(
         tile_m=tile_m,
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
+        # The arch is part of the compile key, so the PDL launch follows it.
+        use_pdl=_arch >= 90,
     )
     if not fa_combine.can_implement(
         dtype, dtype_partial, head_dim, tile_m, k_block_size, log_max_splits,
