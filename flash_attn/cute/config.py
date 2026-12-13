@@ -153,6 +153,9 @@ class FwdHeuristicInputs(NamedTuple):
     has_mask_mod: bool = False
     has_learnable_sink: bool = False
     has_lse: bool = False
+    # SM90: fp16 / bf16 Q with an FP8 e4m3 K/V cache, cast in-kernel (one K/V stage behind an FP8
+    # staging tile); the shared-memory check models that layout.
+    fp8_kv: bool = False
     requested_tile_m: int | None = None
     requested_tile_n: int | None = None
     requested_mma_pv_is_rs: bool | None = None
@@ -2249,7 +2252,9 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 inputs.head_dim_v,
             )
             smem_bytes = sm90_fwd_tile_smem_bytes(
-                *sm90_tile, num_stages=sm90_fwd_num_stages(*sm90_tile)
+                *sm90_tile,
+                num_stages=sm90_fwd_num_stages(*sm90_tile, fp8_kv=inputs.fp8_kv),
+                fp8_kv=inputs.fp8_kv,
             )
             if smem_bytes > SM90_SMEM_BYTES:  # otherwise the launch fails (cudaErrorInvalidValue)
                 raise ValueError(
@@ -3647,13 +3652,29 @@ def sm90_fwd_tile_smem_bytes(
     head_dim: int,
     head_dim_v: int,
     num_stages: int = 2,
+    fp8_kv: bool = False,
 ) -> int:
     """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
 
     For num_stages K/V stages, Q_in_regs=False and 2-byte elements, as the interface builds it.
+    With fp8_kv (SharedStorageQKVStage): one 16-bit K and V stage, no sP (P stays in registers),
+    and an FP8 staging tile of tile_n x head_dim behind its own mbarrier pair.
     """
     element_bytes = 2  # FP16 / BF16
     tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
+    if fp8_kv:
+        buffers = (  # (bytes, alignment)
+            (8 * 2, 8),  # Q mbarriers
+            (8 * 2, 8),  # staging mbarriers
+            (tile_n * tile_hdimv * element_bytes, 1024),  # sV
+            (tile_m * tile_hdim * element_bytes, 1024),  # sQ
+            (tile_n * tile_hdim * element_bytes, 1024),  # sK
+            (tile_n * tile_hdim * 1, 1024),  # sStage, FP8
+        )
+        total = 0
+        for size, align in buffers:
+            total = round_up(total, align) + size
+        return round_up(total, 1024)
     buffers = (  # (bytes, alignment)
         (8 * 2, 8),  # Q mbarriers
         (8 * 2 * num_stages, 8),  # K mbarriers
@@ -3670,13 +3691,19 @@ def sm90_fwd_tile_smem_bytes(
 
 
 def sm90_fwd_num_stages(
-    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+    tile_m: int,
+    tile_n: int,
+    mma_pv_is_rs: bool,
+    head_dim: int,
+    head_dim_v: int,
+    fp8_kv: bool = False,
 ) -> int:
     """K/V pipeline stages of the SM90 forward: the most, of (2, 1), whose shared-memory layout
-    fits SM90_SMEM_BYTES (1 when neither fits; the forward validator then rejects the tile)."""
-    for num_stages in (2, 1):
+    fits SM90_SMEM_BYTES (1 when neither fits; the forward validator then rejects the tile).
+    The FP8-KV layout has one stage."""
+    for num_stages in (1,) if fp8_kv else (2, 1):
         smem_bytes = sm90_fwd_tile_smem_bytes(
-            tile_m, tile_n, mma_pv_is_rs, head_dim, head_dim_v, num_stages
+            tile_m, tile_n, mma_pv_is_rs, head_dim, head_dim_v, num_stages, fp8_kv
         )
         if smem_bytes <= SM90_SMEM_BYTES:
             return num_stages
