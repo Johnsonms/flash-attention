@@ -3041,9 +3041,20 @@ class FlashAttentionForwardSm100:
 
             # The K/V block whose staged bias this warp has in flight (-1: none).
             rel_pending = None
+            rel_rows = None
+            rel_edges = None
             if const_expr(sRelBias is not None):
                 rel_pending = cute.make_rmem_tensor((1,), Int32)
                 rel_pending[0] = Int32(-1)
+                rel_rows = self.staged_rel_bias_rows(
+                    thr_mma_qk, thr_tmem_load, head_idx, self._q_block(work_m, stage), seqlen, head_divmod
+                )
+                # The band's first and last value of this row: what clamped reads outside it return.
+                band = aux_data.tensors[self.staged_aux_band[0]]
+                rel_edges = (
+                    Float32(band[seqlen.offset_q + rel_rows[0], rel_rows[1], 0]),
+                    Float32(band[seqlen.offset_q + rel_rows[0], rel_rows[1], self.staged_rel_bias_extent - 1]),
+                )
             softmax_step = partial(
                 self.softmax_step,
                 softmax=softmax,
@@ -3072,6 +3083,8 @@ class FlashAttentionForwardSm100:
                 n_block_min=n_block_min,
                 sRelBiasWarp=None if const_expr(sRelBias is None) else sRelBias[None, warp_idx, stage],
                 rel_pending=rel_pending,
+                rel_rows=rel_rows,
+                rel_edges=rel_edges,
             )
 
             softmax_step_masked = softmax_step
@@ -3308,6 +3321,8 @@ class FlashAttentionForwardSm100:
         skip_score_mod: cutlass.Constexpr[bool] = False,
         sRelBiasWarp: cute.Tensor | None = None,
         rel_pending: cute.Tensor | None = None,
+        rel_rows=None,
+        rel_edges=None,
     ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
         """Update online-softmax statistics and publish P for one KV block.
 
@@ -3327,7 +3342,6 @@ class FlashAttentionForwardSm100:
         tScP_shape = (tScS_shape[0], tilePlikeFP32)  # (128, 64)
 
         if const_expr(self.staged_rel_bias_extent is not None and not skip_score_mod):
-            rel_rows = self.staged_rel_bias_rows(thr_mma_qk, thr_tmem_load, head_idx, m_block, seqlen, head_divmod)
             if rel_pending[0] != n_block:
                 # Not copied ahead (a tile's first block, or after blocks outside score_mod_window):
                 # retire the stale copy, then copy this block while the warp waits for S.
@@ -3335,7 +3349,7 @@ class FlashAttentionForwardSm100:
                 cute.arch.sync_warp()
                 self.copy_rel_bias_block(sRelBiasWarp, rel_rows, n_block, seqlen, aux_data)
             # The values past the row's block-wide buffer (an unaligned first position needs them).
-            rel_extra = self.rel_bias_extra(thr_mma_qk, thr_tmem_load, m_block, rel_rows, n_block, seqlen, aux_data)
+            rel_extra = self.rel_bias_extra(rel_rows, n_block, seqlen, aux_data)
         # Wait for Si
         if const_expr(self.use_s_ping_pong):
             s_p_o_index = s_p_o_consumer_count & 1
@@ -3393,7 +3407,7 @@ class FlashAttentionForwardSm100:
             elif const_expr(self.staged_rel_bias_extent is not None):
                 self.apply_staged_rel_bias(
                     tSrS_t2r, thr_tmem_load, thr_mma_qk, m_block, n_block, softmax, seqlen,
-                    aux_data, rel_rows, sRelBiasWarp, rel_pending, rel_extra, batch_idx=batch_idx,
+                    aux_data, rel_rows, sRelBiasWarp, rel_pending, rel_extra, rel_edges, batch_idx=batch_idx,
                 )
             elif const_expr(self.score_mod is not None):
                 self.apply_score_mod(
@@ -4632,32 +4646,32 @@ class FlashAttentionForwardSm100:
         cute.arch.cp_async_commit_group()
 
     @cute.jit
-    def rel_bias_extra(self, thr_mma_qk, thr_tmem_load, m_block, rel_rows, n_block, seqlen: SeqlenInfoQK, aux_data: AuxData):
-        """The bias of this row's first 7 columns, read directly (clamped; the reader band-checks)."""
-        cS = cute.make_identity_tensor((self.m_block_size, self.n_block_size))
-        cS = cute.domain_offset((m_block * self.m_block_size, n_block * self.n_block_size), cS)
-        tScS_t2r = thr_tmem_load.partition_D(thr_mma_qk.partition_C(cS)[(None, None), 0, 0])
+    def rel_bias_extra(self, rel_rows, n_block, seqlen: SeqlenInfoQK, aux_data: AuxData):
+        """The 16-byte unit after this row's copy_rel_bias_block row (clamped), as 4 words."""
+        width = const_expr(self.rel_bias_chunk)
         q_idx, h_idx = rel_rows
-        offset = seqlen.seqlen_k - seqlen.seqlen_q
         bias = aux_data.tensors[self.staged_aux_band[0]]
-        extra = cute.make_rmem_tensor((7,), bias.element_type)
-        for i in cutlass.range_constexpr(7):
-            rel = cutlass.max(cutlass.min(q_idx + offset - tScS_t2r[i][1], self.staged_rel_bias_extent - 1), 0)
-            extra[i] = bias[seqlen.offset_q + q_idx, h_idx, rel]
+        start = seqlen.seqlen_k - seqlen.seqlen_q - n_block * self.n_block_size - (width - 1)
+        u = cutlass.max(cutlass.min(((q_idx + start) >> 3) + width // 8, self.staged_rel_bias_extent // 8 - 1), 0)
+        src = bias.iterator + cute.crd2idx((seqlen.offset_q + q_idx, h_idx, 8 * u), bias.layout)
+        words = cute.make_tensor(cute.recast_ptr(src, dtype=cutlass.Uint32), cute.make_layout(4))
+        extra = cute.make_rmem_tensor((4,), cutlass.Uint32)
+        for w in cutlass.range_constexpr(4):
+            extra[w] = words[w]
         return extra
 
     @cute.jit
     def apply_staged_rel_bias(
         self, tSrS_t2r, thr_tmem_load, thr_mma_qk, m_block, n_block, softmax,
         seqlen: SeqlenInfoQK, aux_data: AuxData, rel_rows, sRelBiasWarp: cute.Tensor, rel_pending,
-        rel_extra, batch_idx=None,
+        rel_extra, rel_edges, batch_idx=None,
     ):
         """score_mod on every score, its banded aux tensor read through shared memory.
 
         Each thread holds one row, so reading the band directly is a 32-row gather per warp load.
-        The warp copies its 32 rows x block columns (copy_rel_bias_block), score_mod gets the staged
-        value for each score through _StagedBand, and the copy of the next block starts while this
-        block's softmax runs.
+        The warp copies its 32 rows x block columns (copy_rel_bias_block); each thread reads its
+        row as words, aligned by one prmt per pair; score_mod gets each staged value through
+        _StagedBand; the copy of the next block starts while this block's softmax runs.
         """
         cS = cute.make_identity_tensor((self.m_block_size, self.n_block_size))
         cS = cute.domain_offset((m_block * self.m_block_size, n_block * self.n_block_size), cS)
@@ -4666,6 +4680,7 @@ class FlashAttentionForwardSm100:
         q_idx, h_idx = rel_rows
         offset = seqlen.seqlen_k - seqlen.seqlen_q
         width = const_expr(self.rel_bias_chunk)
+        extent = self.staged_rel_bias_extent
         swz = lane >> 3
         index = const_expr(self.staged_aux_band[0])
         tensors = list(aux_data.tensors)
@@ -4673,39 +4688,52 @@ class FlashAttentionForwardSm100:
         q_ssa = utils.scalar_to_ssa(q_idx, Int32).broadcast_to(one)
         h_ssa = utils.scalar_to_ssa(h_idx, Int32).broadcast_to(one)
         b_ssa = utils.scalar_to_ssa(Int32(0) if const_expr(batch_idx is None) else batch_idx, Int32).broadcast_to(one)
+        sWords = cute.make_tensor(cute.recast_ptr(sRelBiasWarp.iterator, dtype=cutlass.Uint32), cute.make_layout(32 * width // 2))
+        # Column i of this row has relative position lo + (width - 1) - i, at pos = d + (width - 1) - i.
+        lo = q_idx + offset - n_block * self.n_block_size - (width - 1)
+        d = lo & 7
+        dh = d >> 1
+        sel = cutlass.Uint32(0x3210)
+        if (d & 1) != 0:
+            sel = cutlass.Uint32(0x5432)
+        n_words = const_expr(width // 2)
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_warp()
-        # Smallest relative position of the block in this row, rounded down to a multiple of 8.
-        base = ((q_idx + offset - n_block * self.n_block_size - (width - 1)) >> 3) << 3
-        extent = self.staged_rel_bias_extent
-        for i in cutlass.range_constexpr(cute.size(tSrS_t2r.shape)):
-            kv = tScS_t2r[i][1]
-            rel = q_idx + offset - kv
-            pos = rel - base
-            # Out of the band the copied unit is the clamped one: its first or last value
-            # (rel < 0 is masked when causal).
-            elem = pos & 7
-            if const_expr(not self.is_causal):
-                if rel < 0:
-                    elem = 0
-                    pos = 0
-            if rel >= extent:
-                elem = 7
-            if const_expr(i < 7):
-                pos_in = cutlass.min(pos, width - 1)
-                value = sRelBiasWarp[lane * width + 8 * ((pos_in >> 3) ^ swz) + elem]
-                if pos >= width:
-                    value = rel_extra[i]
-            else:
-                value = sRelBiasWarp[lane * width + 8 * ((pos >> 3) ^ swz) + elem]
-            tensors[index] = _StagedBand(value)
-            score = utils.scalar_to_ssa(tSrS_t2r[i] * softmax.softmax_scale, Float32).broadcast_to(one)
-            kv_ssa = utils.scalar_to_ssa(utils.clamp_index(kv, seqlen.seqlen_k), Int32).broadcast_to(one)
-            out = call_score_mod(
-                self.score_mod, score, b_ssa, h_ssa, q_ssa, kv_ssa, seqlen,
-                AuxData(tensors=tensors, scalars=aux_data.scalars),
-            )
-            tSrS_t2r[i] = out[0]
+
+        def word(m):
+            k = dh + m
+            kk = cutlass.min(k, n_words - 1)
+            w = cutlass.Uint32(sWords[lane * n_words + (((kk >> 2) ^ swz) << 2) + (kk & 3)])
+            if const_expr(m >= n_words - 3):
+                for e in cutlass.range_constexpr(4):
+                    if k == n_words + e:
+                        w = cutlass.Uint32(rel_extra[e])
+            return w
+
+        w_next = word(0)
+        for m in cutlass.range_constexpr(n_words):
+            w_cur = w_next
+            w_next = word(m + 1)
+            pair = utils.prmt_b32(w_cur, w_next, sel)
+            for half in cutlass.range_constexpr(2):
+                j = 2 * m + half
+                i = width - 1 - j
+                value = utils.u32_as_f32(pair << 16 if half == 0 else pair & cutlass.Uint32(0xFFFF0000))
+                rel = lo + j
+                if rel >= extent:
+                    value = rel_edges[1]
+                if const_expr(not self.is_causal):
+                    if rel < 0:
+                        value = rel_edges[0]
+                tensors[index] = _StagedBand(value)
+                kv = tScS_t2r[i][1]
+                score = utils.scalar_to_ssa(tSrS_t2r[i] * softmax.softmax_scale, Float32).broadcast_to(one)
+                kv_ssa = utils.scalar_to_ssa(utils.clamp_index(kv, seqlen.seqlen_k), Int32).broadcast_to(one)
+                out = call_score_mod(
+                    self.score_mod, score, b_ssa, h_ssa, q_ssa, kv_ssa, seqlen,
+                    AuxData(tensors=tensors, scalars=aux_data.scalars),
+                )
+                tSrS_t2r[i] = out[0]
         cute.arch.sync_warp()
         self.copy_rel_bias_block(sRelBiasWarp, rel_rows, n_block - 1, seqlen, aux_data)
         rel_pending[0] = n_block - 1

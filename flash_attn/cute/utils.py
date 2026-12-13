@@ -435,6 +435,42 @@ def cp_async_16b(dst_smem: cute.Pointer, src_gmem: cute.Pointer, *, loc=None, ip
 
 
 @dsl_user_op
+def prmt_b32(a, b, sel, *, loc=None, ip=None) -> cutlass.Uint32:
+    """prmt.b32: bytes of the 8-byte {b, a} chosen by the 4 nibbles of sel."""
+    return cutlass.Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(sel).ir_value(loc=loc, ip=ip),
+            ],
+            "prmt.b32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
+def u32_as_f32(x, *, loc=None, ip=None) -> Float32:
+    """The bits of x as a Float32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Uint32(x).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
 def smid(*, loc=None, ip=None) -> Int32:
     return Int32(
         llvm.inline_asm(
