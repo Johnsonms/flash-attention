@@ -689,8 +689,8 @@ def _flash_attn_fwd(
             on that side). A promise that score_mod returns the score unchanged outside that
             window, e.g. a relative bias that is zero beyond some distance. A kernel may then
             skip score_mod on K/V blocks entirely outside it; one that does not is still
-            correct. Compile-time: each window compiles its own kernel. Used by the SM90
-            forward without block sparsity; ignored elsewhere.
+            correct. Compile-time: each window compiles its own kernel. Used by the SM90 and
+            SM100 forwards without block sparsity; ignored elsewhere (SwapAB decode included).
         scales: Dequantization scales of low-precision Q/K/V (see TensorwiseScales and
             BlockScales). BlockScales give BF16 output and support only dense, unsplit,
             forward-only attention. BlockScales.v selects native MXFP8 PV with e4m3 V, which
@@ -1584,6 +1584,11 @@ def _flash_attn_fwd(
                     seqlen_k_per_split=seqlen_k_per_split,
                     has_tile_count_semaphore=tile_count_semaphore is not None,
                     **mxfp8_kwargs,
+                    **(
+                        dict(score_mod_window=score_mod_window)
+                        if score_mod_window is not None and not use_swapab and not use_block_sparsity
+                        else {}
+                    ),
                 )
         elif arch // 10 == 12:
             # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity

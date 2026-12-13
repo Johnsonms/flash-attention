@@ -11,7 +11,8 @@ from cutlass.cute import Float32
 
 from flash_attn.cute.interface import _flash_attn_fwd
 
-IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+# The SM90 and SM100 / SM103 standard forwards use score_mod_window.
+USES_WINDOW = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10)
 
 
 def banded_rel_bias(extent, banded=True):
@@ -76,7 +77,7 @@ def run(q, k, v, bias, causal, score_mod, window):
     return out, lse
 
 
-@pytest.mark.skipif(not IS_SM90, reason="the SM90 forward uses score_mod_window")
+@pytest.mark.skipif(not USES_WINDOW, reason="only the SM90 and SM100 forwards use score_mod_window")
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("extent", [64, 512])
 @pytest.mark.parametrize(
@@ -94,7 +95,7 @@ def test_score_mod_window_matches_full_score_mod(seqlen_q, seqlen_k, extent, cau
         torch.testing.assert_close(out_w.float(), reference(q, k, v, bias, causal), atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.skipif(not IS_SM90, reason="the SM90 forward uses score_mod_window")
+@pytest.mark.skipif(not USES_WINDOW, reason="only the SM90 and SM100 forwards use score_mod_window")
 def test_score_mod_window_skips_blocks():
     """A score_mod that breaks the promise shows the skip: blocks outside the window lose it."""
     extent = 64
@@ -105,7 +106,7 @@ def test_score_mod_window_skips_blocks():
     assert not torch.equal(out, out_w)
 
 
-@pytest.mark.skipif(not IS_SM90, reason="the SM90 forward uses score_mod_window")
+@pytest.mark.skipif(not USES_WINDOW, reason="only the SM90 and SM100 forwards use score_mod_window")
 def test_score_mod_window_unbounded_sides():
     """(None, None) is the whole row: same output as no window."""
     q, k, v, bias = make_inputs(1, 256, 1024, 8, 2, 128, 64)

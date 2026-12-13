@@ -225,6 +225,7 @@ class FlashAttentionForwardSm100:
         q_subtile_factor: int = 1,
         kv_subtile_factor: int = 1,
         score_mod: cutlass.Constexpr | None = None,
+        score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
         mask_mod: cutlass.Constexpr | None = None,
         has_aux_tensors: cutlass.Constexpr = False,
         paged_kv_non_tma: bool = False,
@@ -355,6 +356,10 @@ class FlashAttentionForwardSm100:
             not self.is_split_kv or self.head_dim_v_padded < 192 or self.chunked_split_epi
         ), "SplitKV is not supported for hdim_v >= 192 except 256"
         self.score_mod = score_mod
+        # (left, right) like window_size: the caller promises score_mod is the identity outside
+        # this window, so unmasked K/V blocks outside it skip score_mod (score_mod_n_blocks).
+        assert score_mod_window is None or score_mod is not None
+        self.score_mod_window = score_mod_window
         self.mask_mod = mask_mod
         self.score_vec_size: cutlass.Constexpr = getattr(
             score_mod, "__vec_size__", 1 if cutlass.const_expr(has_aux_tensors) else 2
@@ -3124,22 +3129,33 @@ class FlashAttentionForwardSm100:
                         # Peel the tile's last step (it sums its own P): a runtime last-step
                         # branch in the loop body is measurably slower.
                         n_unmasked -= 1
+                    if const_expr(self.pv_ones_step_sum):
+                        unmasked_step = partial(softmax_step, tile_last=False)
+                    elif const_expr(self.mask_mod is not None):
+                        unmasked_step = partial(softmax_step, mask_fn=partial(mask_fn, mask_seqlen=False))
+                    else:
+                        unmasked_step = softmax_step
+                    if const_expr(self.score_mod_window is not None):
+                        window_n_block_min, window_n_block_max = self.score_mod_n_blocks(
+                            seqlen, self._q_block(work_m, stage)
+                        )
                     for n_tile in cutlass.range(n_unmasked, unroll=1):
                         n_block = n_block_max - n_tile - 1
-                        if const_expr(self.pv_ones_step_sum):
-                            s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
+                        if const_expr(self.score_mod_window is None):
+                            s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = unmasked_step(
                                 s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
-                                tile_last=False,
-                            )
-                        elif const_expr(self.mask_mod is not None):
-                            s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
-                                s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
-                                mask_fn=partial(mask_fn, mask_seqlen=False),
                             )
                         else:
-                            s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
-                                s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
-                            )
+                            # Uniform per CTA: one of two inlined variants of the same step.
+                            if n_block >= window_n_block_min and n_block < window_n_block_max:
+                                s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = unmasked_step(
+                                    s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
+                                )
+                            else:
+                                s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = unmasked_step(
+                                    s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase, n_block,
+                                    skip_score_mod=True,
+                                )
                     if const_expr(self.pv_ones_step_sum):
                         if n_unmasked >= 0:
                             s_p_o_consumer_count, sm_stats_producer_phase, s0_s1_sequence_phase = softmax_step(
@@ -3246,6 +3262,7 @@ class FlashAttentionForwardSm100:
         delayed_sum: DelayedRowSum | None = None,
         n_block_min: Int32 | None = None,
         tile_last: cutlass.Constexpr[bool | None] = None,
+        skip_score_mod: cutlass.Constexpr[bool] = False,
     ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
         """Update online-softmax statistics and publish P for one KV block.
 
@@ -3314,7 +3331,11 @@ class FlashAttentionForwardSm100:
         )
         valid = (n_block >= 0 and seqlen.seqlen_q > 0 and seqlen.seqlen_k > 0) if check_empty else True
         if const_expr(self.mask_mod is None) or valid:
-            if const_expr(self.score_mod is not None):
+            if const_expr(self.score_mod is not None and skip_score_mod):
+                # Outside score_mod_window score_mod is the identity, but the softmax scale it
+                # is applied after (compute_softmax_scale_log2) still is.
+                tSrS_t2r.store(tSrS_t2r.load() * softmax.softmax_scale)
+            elif const_expr(self.score_mod is not None):
                 self.apply_score_mod(
                     tSrS_t2r,
                     thr_tmem_load,
@@ -4510,6 +4531,31 @@ class FlashAttentionForwardSm100:
     #     cute.arch.barrier_arrive(
     #         barrier_id=int(NamedBarrierFwdSm100.WarpSchedulerWG1) + next_wg, number_of_threads=2 * 128,
     #     )
+
+    @cute.jit
+    def score_mod_n_blocks(self, seqlen: SeqlenInfoQK, q_block: Int32):
+        """[min, max) of the N blocks that meet score_mod_window for the rows of this Q block.
+
+        Same geometry as BlockInfo's local window (bottom-right aligned query positions). With
+        2CTA the range covers both CTAs' rows (q_block is cta_rank 0's, see work_q_block), so
+        it is conservative for each CTA and the same in both.
+        """
+        window_left, window_right = self.score_mod_window
+        offset = seqlen.seqlen_k - seqlen.seqlen_q
+        m_idx_min = q_block * self.m_block_size
+        m_idx_max = (q_block + self.cta_group_size) * self.m_block_size
+        if const_expr(self.pack_gqa):
+            m_idx_min = m_idx_min // self.qhead_per_kvhead
+            m_idx_max = cute.ceil_div(m_idx_max, self.qhead_per_kvhead)
+        n_block_min = Int32(0)
+        if const_expr(window_left is not None):
+            n_block_min = cutlass.max((m_idx_min + offset - window_left) // self.n_block_size, 0)
+        n_block_max = cute.ceil_div(seqlen.seqlen_k, self.n_block_size)
+        if const_expr(window_right is not None):
+            n_block_max = cutlass.min(
+                n_block_max, cute.ceil_div(m_idx_max + offset + window_right, self.n_block_size)
+            )
+        return n_block_min, n_block_max
 
     @cute.jit
     def apply_score_mod(
