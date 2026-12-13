@@ -669,7 +669,7 @@ def _flash_attn_fwd(
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
     score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
-    _staged_rel_bias_extent: Optional[int] = None,
+    _staged_aux_band: Optional[Tuple[int, int]] = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -709,6 +709,18 @@ def _flash_attn_fwd(
             w is None or isinstance(w, int) for w in score_mod_window
         ):
             raise ValueError("score_mod_window must be (left, right) of ints or None")
+    if _staged_aux_band is not None:
+        # Prototype (SM100 forward): aux_tensors[index] is (total_q, heads, >= extent), 16-bit,
+        # with 16-byte aligned rows, and score_mod reads it only at
+        # [offset_q + q, h, clamp(q + seqlen_k - seqlen_q - k, 0, extent - 1)].
+        index, extent = _staged_aux_band
+        band = aux_tensors[index]
+        if not (
+            band.dim() == 3 and band.element_size() == 2 and band.stride(-1) == 1
+            and band.stride(0) % 8 == 0 and band.stride(1) % 8 == 0 and band.data_ptr() % 16 == 0
+            and extent % 8 == 0 and extent <= band.shape[-1]
+        ):
+            raise ValueError("_staged_aux_band needs a 16-bit (tokens, heads, extent) tensor with 16-byte aligned rows")
     requires_grad = any(
         t is not None and t.requires_grad for t in (q, k, v, qv, learnable_sink)
     )
@@ -1305,7 +1317,7 @@ def _flash_attn_fwd(
         causal,
         score_mod_hash,
         score_mod_window,
-        _staged_rel_bias_extent,
+        _staged_aux_band,
         mask_mod_hash,
         use_block_sparsity,
         block_sparse_broadcast_pattern,
@@ -1593,8 +1605,8 @@ def _flash_attn_fwd(
                     ),
                     # Prototype: see FlashAttentionForwardSm100.apply_staged_rel_bias.
                     **(
-                        dict(staged_rel_bias_extent=_staged_rel_bias_extent)
-                        if _staged_rel_bias_extent is not None and not use_swapab and not use_block_sparsity
+                        dict(staged_aux_band=_staged_aux_band)
+                        if _staged_aux_band is not None and not use_swapab and not use_block_sparsity
                         else {}
                     ),
                 )

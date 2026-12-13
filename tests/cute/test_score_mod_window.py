@@ -167,8 +167,46 @@ def test_staged_rel_bias_matches_score_mod(window):
         )[:2]
 
     out, lse = run()
-    for kwargs in (dict(_staged_rel_bias_extent=extent),
-                   dict(_staged_rel_bias_extent=extent, score_mod_window=(extent - 1, 0))):
+    for kwargs in (dict(_staged_aux_band=(0, extent)),
+                   dict(_staged_aux_band=(0, extent), score_mod_window=(extent - 1, 0))):
         out_s, lse_s = run(**kwargs)
         assert torch.equal(out, out_s)
         assert torch.equal(lse, lse_s)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="the staged aux band is an SM100 forward prototype",
+)
+def test_staged_aux_band_any_score_mod():
+    """Prototype: a score_mod that uses the clamped band value non-additively keeps its bits."""
+    torch.manual_seed(1)
+    extent, heads, heads_kv, dim, lengths = 256, 16, 4, 128, (1000, 333, 1537)
+    cu_seqlens = torch.tensor((0,) + lengths, device="cuda").cumsum(0).int()
+    total = int(cu_seqlens[-1])
+    q = torch.randn(total, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(total, heads_kv, dim, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(total, heads_kv, dim, device="cuda", dtype=torch.bfloat16)
+    gate = torch.rand(total, heads, extent, device="cuda", dtype=torch.bfloat16)
+
+    @cute.jit
+    def clamped_gate(scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+        # Beyond the band the last value holds (a T5-style clamp), so no score is left unmodified.
+        rel = (q_idx + (seqlen_info.seqlen_k - seqlen_info.seqlen_q)) - kv_idx
+        rel_0 = rel[0]
+        rel_idx = rel_0 if rel_0 >= 0 else 0
+        rel_idx = rel_idx if rel_idx < extent else (extent - 1)
+        g = Float32(aux_tensors[0][(seqlen_info.offset_q + q_idx)[0], h_idx[0], rel_idx])
+        return scores * g - g
+
+    def run(**kwargs):
+        return _flash_attn_fwd(
+            q, k, v, cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max(lengths), max_seqlen_k=max(lengths), causal=True, pack_gqa=False,
+            score_mod=clamped_gate, aux_tensors=[gate], return_lse=True, **kwargs,
+        )[:2]
+
+    out, lse = run()
+    out_s, lse_s = run(_staged_aux_band=(0, extent))
+    assert torch.equal(out, out_s)
+    assert torch.equal(lse, lse_s)
