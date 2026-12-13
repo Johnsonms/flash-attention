@@ -1333,10 +1333,12 @@ def select_sm100_smem_layout(
     is_static_persistent: bool,
     use_clc_scheduler: bool,
     overlap_sO_sQ: bool | None = None,
+    reserved_bytes: int = 0,
 ) -> tuple[bool, int]:
     """Return (overlap_sO_sQ, kv_stage): alias O with Q, then fill the budget with KV stages.
 
-    A given overlap_sO_sQ is kept, and kv_stage fills the budget it leaves.
+    A given overlap_sO_sQ is kept, and kv_stage fills the budget it leaves after reserved_bytes
+    (another SMEM buffer, e.g. the forward's staged score_mod band).
     """
     head_dim_padded, head_dim_v_padded = inputs.head_dim_padded, inputs.head_dim_v_padded
     # FlashAttentionForwardSm100.is_persistent: static, CLC, or varlen-semaphore dynamic.
@@ -1364,7 +1366,7 @@ def select_sm100_smem_layout(
     q_o = (max(q + sfq, o) if overlap_sO_sQ else q + sfq + o) + sfp + ones
     budget_kib = sm107_pv_tuning(inputs).smem_budget_kib
     budget = _SM100_KV_STAGE_BUDGET_BYTES if budget_kib is None else budget_kib * 1024
-    kv_stage = min((budget - q_o) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
+    kv_stage = min((budget - q_o - reserved_bytes) // (max(k, v) + sfkv), SM100_MAX_KV_STAGE)
     # 1CTA hd192/128 fits a third stage with the uneven [K, V, K] layout.
     if sm100_uneven_kv_smem(head_dim_padded, head_dim_v_padded, kv_stage + 1, use_2cta_instrs):
         kv_stage = 3

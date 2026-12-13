@@ -378,6 +378,9 @@ class FlashAttentionForwardSm100:
         # softmax warps stage through shared memory (see apply_staged_aux_band).
         self.staged_aux_band = staged_aux_band
         self.staged_rel_bias_extent = None if staged_aux_band is None else staged_aux_band[1]
+        # (index, extent, True): the band is an additive relative bias (rel_bias), zero outside
+        # [0, extent); the kernel adds the staged value instead of calling score_mod per score.
+        self.staged_band_additive = staged_aux_band is not None and len(staged_aux_band) > 2 and bool(staged_aux_band[2])
         assert staged_aux_band is None or (score_mod is not None and has_aux_tensors)
         assert staged_aux_band is None or staged_aux_band[1] % 8 == 0
         self.mask_mod = mask_mod
@@ -3050,11 +3053,15 @@ class FlashAttentionForwardSm100:
                     thr_mma_qk, thr_tmem_load, head_idx, self._q_block(work_m, stage), seqlen, head_divmod
                 )
                 # The band's first and last value of this row: what clamped reads outside it return.
-                band = aux_data.tensors[self.staged_aux_band[0]]
-                rel_edges = (
-                    Float32(band[seqlen.offset_q + rel_rows[0], rel_rows[1], 0]),
-                    Float32(band[seqlen.offset_q + rel_rows[0], rel_rows[1], self.staged_rel_bias_extent - 1]),
-                )
+                # An additive band is zero outside it.
+                if const_expr(self.staged_band_additive):
+                    rel_edges = (Float32(0.0), Float32(0.0))
+                else:
+                    band = aux_data.tensors[self.staged_aux_band[0]]
+                    rel_edges = (
+                        Float32(band[seqlen.offset_q + rel_rows[0], rel_rows[1], 0]),
+                        Float32(band[seqlen.offset_q + rel_rows[0], rel_rows[1], self.staged_rel_bias_extent - 1]),
+                    )
             softmax_step = partial(
                 self.softmax_step,
                 softmax=softmax,
@@ -4725,15 +4732,18 @@ class FlashAttentionForwardSm100:
                 if const_expr(not self.is_causal):
                     if rel < 0:
                         value = rel_edges[0]
-                tensors[index] = _StagedBand(value)
-                kv = tScS_t2r[i][1]
-                score = utils.scalar_to_ssa(tSrS_t2r[i] * softmax.softmax_scale, Float32).broadcast_to(one)
-                kv_ssa = utils.scalar_to_ssa(utils.clamp_index(kv, seqlen.seqlen_k), Int32).broadcast_to(one)
-                out = call_score_mod(
-                    self.score_mod, score, b_ssa, h_ssa, q_ssa, kv_ssa, seqlen,
-                    AuxData(tensors=tensors, scalars=aux_data.scalars),
-                )
-                tSrS_t2r[i] = out[0]
+                if const_expr(self.staged_band_additive):
+                    tSrS_t2r[i] = tSrS_t2r[i] * softmax.softmax_scale + value
+                else:
+                    tensors[index] = _StagedBand(value)
+                    kv = tScS_t2r[i][1]
+                    score = utils.scalar_to_ssa(tSrS_t2r[i] * softmax.softmax_scale, Float32).broadcast_to(one)
+                    kv_ssa = utils.scalar_to_ssa(utils.clamp_index(kv, seqlen.seqlen_k), Int32).broadcast_to(one)
+                    out = call_score_mod(
+                        self.score_mod, score, b_ssa, h_ssa, q_ssa, kv_ssa, seqlen,
+                        AuxData(tensors=tensors, scalars=aux_data.scalars),
+                    )
+                    tSrS_t2r[i] = out[0]
         cute.arch.sync_warp()
         self.copy_rel_bias_block(sRelBiasWarp, rel_rows, n_block - 1, seqlen, aux_data)
         rel_pending[0] = n_block - 1

@@ -33,6 +33,7 @@ from flash_attn.cute.config import (
     config_kv_subtile_factor,
     select_bwd_config,
     select_fwd_config,
+    select_sm100_smem_layout,
     select_mla_fwd_config,
     sparse_mla_qhead_tile,
     SWAPAB,
@@ -627,6 +628,45 @@ def _validate_block_scales(
     return scales._replace(q=sfq, k=sfk, v=sfv, v_bf16=maybe_contiguous(v_bf16))
 
 
+@lru_cache(maxsize=None)
+def _rel_bias_score_mod(extent: int, dense: bool) -> Callable:
+    """score_mod for rel_bias: adds rel_bias[q, h, d] where d = q + seqlen_k - seqlen_q - k is in
+    [0, extent); 0 elsewhere. rel_bias is (total_q, heads, extent) with cu_seqlens_q, or
+    (batch, seqlen_q, heads, extent)."""
+
+    @cute.jit
+    def _rel(q_idx, kv_idx, seqlen_info):
+        rel = (q_idx + (seqlen_info.seqlen_k - seqlen_info.seqlen_q)) - kv_idx
+        rel_0 = rel[0]
+        rel_idx = rel_0 if rel_0 >= 0 else 0
+        rel_idx = rel_idx if rel_idx < extent else (extent - 1)
+        return rel_0, rel_idx
+
+    @cute.jit
+    def rel_bias_varlen(scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+        rel_0, rel_idx = _rel(q_idx, kv_idx, seqlen_info)
+        bias = aux_tensors[0][(seqlen_info.offset_q + q_idx)[0], h_idx[0], rel_idx]
+        return scores + (Float32(bias) if rel_0 == rel_idx else Float32(0.0))
+
+    @cute.jit
+    def rel_bias_dense(scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+        rel_0, rel_idx = _rel(q_idx, kv_idx, seqlen_info)
+        bias = aux_tensors[0][b_idx[0], q_idx[0], h_idx[0], rel_idx]
+        return scores + (Float32(bias) if rel_0 == rel_idx else Float32(0.0))
+
+    return rel_bias_dense if dense else rel_bias_varlen
+
+
+def _rel_bias_band_ok(rel_bias: torch.Tensor) -> bool:
+    """Whether the SM100 forward can stage rel_bias through shared memory (16-bit, rows 16-byte aligned)."""
+    extent = rel_bias.shape[-1]
+    return (
+        rel_bias.dim() == 3 and rel_bias.element_size() == 2 and rel_bias.stride(-1) == 1
+        and rel_bias.stride(0) % 8 == 0 and rel_bias.stride(1) % 8 == 0
+        and rel_bias.data_ptr() % 16 == 0 and extent % 8 == 0
+    )
+
+
 def _flash_attn_fwd(
     q: Optional[torch.Tensor],
     k: Optional[torch.Tensor],
@@ -669,7 +709,8 @@ def _flash_attn_fwd(
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
     score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
-    _staged_aux_band: Optional[Tuple[int, int]] = None,
+    _staged_aux_band: Optional[Tuple[int, ...]] = None,
+    rel_bias: Optional[torch.Tensor] = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -692,6 +733,13 @@ def _flash_attn_fwd(
             skip score_mod on K/V blocks entirely outside it; one that does not is still
             correct. Compile-time: each window compiles its own kernel. Used by the SM90 and
             SM100 forwards without block sparsity; ignored elsewhere (SwapAB decode included).
+        rel_bias: Optional relative-position bias, (total_q, heads, extent) with cu_seqlens_q or
+            (batch, seqlen_q, heads, extent): adds rel_bias[q, h, d] to the score (after
+            softmax_scale), d = q + seqlen_k - seqlen_q - k, for 0 <= d < extent; 0 elsewhere.
+            Not combined with score_mod, aux_tensors, score_mod_window or softcap. Every
+            forward serves it as a score_mod; the SM100 / SM110 forward (16-bit varlen bias,
+            extent % 8 == 0, 16-byte aligned rows, more than one query per sequence) stages the
+            band through shared memory one K/V block ahead and adds it directly.
         scales: Dequantization scales of low-precision Q/K/V (see TensorwiseScales and
             BlockScales). BlockScales give BF16 output and support only dense, unsplit,
             forward-only attention. BlockScales.v selects native MXFP8 PV with e4m3 V, which
@@ -700,6 +748,22 @@ def _flash_attn_fwd(
             else a FwdConfig.
     """
     aux_scalars = tuple(aux_scalars) if aux_scalars else None
+    if rel_bias is not None:
+        if score_mod is not None or aux_tensors or score_mod_window is not None or _staged_aux_band is not None:
+            raise ValueError("rel_bias cannot be combined with score_mod, aux_tensors or score_mod_window")
+        if softcap is not None and softcap != 0.0:
+            raise ValueError("rel_bias cannot be combined with softcap")
+        if rel_bias.dim() not in (3, 4) or (rel_bias.dim() == 3) != (cu_seqlens_q is not None):
+            raise ValueError(
+                "rel_bias must be (total_q, heads, extent) with cu_seqlens_q or (batch, seqlen_q, heads, extent)"
+            )
+        extent = rel_bias.shape[-1]
+        score_mod = _rel_bias_score_mod(extent, rel_bias.dim() == 4)
+        aux_tensors = [rel_bias]
+        # The bias is zero outside 0 <= q + seqlen_k - seqlen_q - k < extent.
+        score_mod_window = (extent - 1, 0)
+        if _rel_bias_band_ok(rel_bias) and (max_seqlen_q is None or max_seqlen_q > 1):
+            _staged_aux_band = (0, extent, True)
     if score_mod_window is not None:
         # Checked before softcap becomes a score_mod: softcap is not the identity anywhere.
         if score_mod is None:
@@ -713,7 +777,7 @@ def _flash_attn_fwd(
         # Prototype (SM100 forward): aux_tensors[index] is (total_q, heads, >= extent), 16-bit,
         # with 16-byte aligned rows, and score_mod reads it only at
         # [offset_q + q, h, clamp(q + seqlen_k - seqlen_q - k, 0, extent - 1)].
-        index, extent = _staged_aux_band
+        index, extent = _staged_aux_band[:2]
         band = aux_tensors[index]
         if not (
             band.dim() == 3 and band.element_size() == 2 and band.stride(-1) == 1
@@ -1001,6 +1065,24 @@ def _flash_attn_fwd(
     )
     # The config is chosen; from here on the window only reaches the kernels, so use the clamped sides.
     window_size_left, window_size_right = kernel_window_left, kernel_window_right
+    if _staged_aux_band is not None:
+        # The staged band (per softmax warp 32 rows x tile_n 16-bit values per Q stage) takes the
+        # room of the O buffer aliased with Q, then of whole K/V stages; with fewer than 2 K/V
+        # stages left the call goes through score_mod unstaged (same bits).
+        kv_stage = None
+        if arch // 10 in [10, 11] and isinstance(config, FwdConfig) and not config.use_swapab:
+            _, kv_stage = select_sm100_smem_layout(
+                inputs, tile_m=config.tile_m, tile_n=config.tile_n, q_stage=config.q_stage,
+                num_splits=config.num_splits, use_2cta_instrs=config.use_2cta_instrs,
+                is_static_persistent=config.is_static_persistent,
+                use_clc_scheduler=config.use_clc_scheduler, overlap_sO_sQ=True,
+                reserved_bytes=config.q_stage * 128 * config.tile_n * 2,
+            )
+            kv_stage = min(kv_stage, config.kv_stage)
+        if kv_stage is not None and kv_stage >= 2:
+            config = replace(config, overlap_sO_sQ=True, kv_stage=kv_stage)
+        else:
+            _staged_aux_band = None
     num_splits = config.num_splits
     mla_kernel = config.kernel if isinstance(config, MlaFwdConfig) else None
     mla_1cta = mla_kernel in ("1cta", "1cta_kb64")
