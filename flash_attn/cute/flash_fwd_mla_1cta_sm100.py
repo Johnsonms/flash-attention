@@ -71,6 +71,7 @@ from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.block_info import BlockInfo
 from flash_attn.cute.flash_fwd_sm100 import DescaleTensors
 import flash_attn.cute.blackwell_helpers as fa_sm100_utils
+import flash_attn.cute.pipeline as pipeline_custom
 from flash_attn.cute.softmax import SoftmaxSm100, apply_learnable_sink, load_learnable_sink
 from flash_attn.cute.tile_scheduler import (
     SchedulerState,
@@ -1145,7 +1146,8 @@ class FlashAttentionMLAForward1CtaSm100:
         storage = smem.allocate(SharedStorage)
 
         # ==== TMEM stuff ====
-        tmem_alloc_barrier = pipeline.NamedBarrier(
+        # TMEM handoffs span warp-role branches, so all waits and arrivals must be unaligned.
+        tmem_alloc_barrier = pipeline_custom.NamedBarrier(
             barrier_id=int(NamedBarrierFwdSm100_MLA2CTA.TmemPtr),
             num_threads=self.num_mma_threads + self.num_softmax_threads + self.num_epilogue_threads,
         )
@@ -1427,7 +1429,7 @@ class FlashAttentionMLAForward1CtaSm100:
                 cute.arch.setmaxregister_decrease(self.num_regs_mma)
             # ==== Allocate TMEM ====
             tmem.allocate(self.tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.mma(
                 sQst,
@@ -1455,13 +1457,13 @@ class FlashAttentionMLAForward1CtaSm100:
                 tile_scheduler=tile_scheduler,
             )
             tmem.relinquish_alloc_permit()
-            tmem_alloc_barrier.arrive_and_wait()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem.free(tmem_ptr)
 
         if warp_idx in self.softmax_warp_indices:
             if const_expr(self.num_regs_softmax > self.num_regs_per_thread):
                 cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.softmax_loop(
                 softmax_scale_log2,
@@ -1482,7 +1484,7 @@ class FlashAttentionMLAForward1CtaSm100:
                 descale_tensors,
                 tile_scheduler=tile_scheduler,
             )
-            tmem_alloc_barrier.arrive()
+            tmem_alloc_barrier.arrive_unaligned()
 
         if warp_idx in self.epilogue_warp_indices:
             if const_expr(self.num_regs_epilogue < self.num_regs_per_thread):
@@ -1490,7 +1492,7 @@ class FlashAttentionMLAForward1CtaSm100:
             elif const_expr(self.num_regs_epilogue > self.num_regs_per_thread):
                 cute.arch.setmaxregister_increase(self.num_regs_epilogue)
 
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             self.correction_loop(
                 softmax_scale_log2,
@@ -1515,7 +1517,7 @@ class FlashAttentionMLAForward1CtaSm100:
                 learnable_sink=learnable_sink,
                 mOlo=mOlo,
             )
-            tmem_alloc_barrier.arrive()
+            tmem_alloc_barrier.arrive_unaligned()
 
     @cute.jit
     def clc_scheduler_warp(

@@ -51,6 +51,7 @@ from flash_attn.cute.compat import (
     TmemAllocator,
     get_smem_capacity_in_bytes,
 )
+import flash_attn.cute.pipeline as pipeline_custom
 from flash_attn.cute.utils import get_batch_from_cu_tensor
 
 
@@ -532,7 +533,8 @@ class dKGemmKernel:
             defer_sync=True,
         )
 
-        tmem_alloc_barrier = pipeline.NamedBarrier(
+        # TMEM handoffs span warp-role branches, so all waits and arrivals must be unaligned.
+        tmem_alloc_barrier = pipeline_custom.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
         )
@@ -792,7 +794,7 @@ class dKGemmKernel:
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             # (MMA, MMA_M, MMA_N, STAGE)
             tCtdK_base = cute.make_tensor(tmem_ptr, tCtdK_fake.layout)
@@ -885,7 +887,7 @@ class dKGemmKernel:
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             # (MMA, MMA_M, MMA_N, STAGE)
             tCtdK_base = cute.make_tensor(tmem_ptr, tCtdK_fake.layout)

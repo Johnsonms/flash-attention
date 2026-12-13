@@ -51,6 +51,7 @@ from flash_attn.cute.compat import (
     get_smem_capacity_in_bytes,
 )
 from flash_attn.cute.config import sparse_mla_qhead_tile
+import flash_attn.cute.pipeline as pipeline_custom
 from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManager
 from flash_attn.cute.utils import get_batch_from_cu_tensor
 
@@ -577,7 +578,8 @@ class dQdQvGemmKernel:
         # ------------------------------------------------------------------ #
         # TMEM Allocation                                                    #
         # ------------------------------------------------------------------ #
-        tmem_alloc_barrier = pipeline.NamedBarrier(
+        # TMEM handoffs span warp-role branches, so all waits and arrivals must be unaligned.
+        tmem_alloc_barrier = pipeline_custom.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_ids)),
         )
@@ -874,7 +876,7 @@ class dQdQvGemmKernel:
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
             # --- Retrieve TMEM ptr and make accumulator tensors
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             # (MMA, MMA_M, MMA_N, STAGE)
             if const_expr(self.compute_dQ):
@@ -972,7 +974,7 @@ class dQdQvGemmKernel:
             tmem.allocate(self.num_tmem_alloc_cols)
 
             # ---- Retrieving tensor memory ptr and make accumulator tensor ----
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             # (MMA, MMA_M, MMA_N, STAGE)
             if const_expr(self.compute_dQ):
