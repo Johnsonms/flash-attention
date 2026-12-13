@@ -632,6 +632,29 @@ def _validate_block_scales(
     return scales._replace(q=sfq, k=sfk, v=sfv, v_bf16=maybe_contiguous(v_bf16))
 
 
+def _check_fp8_kv_dequant_args(*, k, v, qv, page_table, block_sparse_tensors, mma_pv_is_rs) -> None:
+    """Reject what the SM90 FP8-KV dequant path (fp16/bf16 Q, fp8 e4m3 K/V) does not cover."""
+    unsupported = {
+        "K/V other than fp8 e4m3": (
+            k is None or v.dtype != torch.float8_e4m3fn or k.dtype != v.dtype
+        ),
+        f"head_dim (k {None if k is None else k.shape[-1]}, v {v.shape[-1]}) other than 256 or 512": (
+            k is None or k.shape[-1] != v.shape[-1] or k.shape[-1] not in (256, 512)
+        ),
+        "a non-paged KV cache": page_table is None,
+        "qv": qv is not None,
+        "block sparsity": block_sparse_tensors is not None,
+        # The fp8 staging tile only fits in smem when P stays in registers.
+        "mma_pv_is_rs=False": mma_pv_is_rs is False,
+    }
+    for feature, present in unsupported.items():
+        if present:
+            raise NotImplementedError(
+                "FA4 SM90 FP8 KV cache (fp16/bf16 Q, fp8 e4m3 K/V cast in-kernel) "
+                f"does not support {feature}."
+            )
+
+
 def _flash_attn_fwd(
     q: Optional[torch.Tensor],
     k: Optional[torch.Tensor],
@@ -791,7 +814,24 @@ def _flash_attn_fwd(
         "inputs must be float16, bfloat16, fp8 e4m3fn, or fp8 e5m2"
     )
     
-    if not qk_blockscaled:
+    arch = _get_device_arch() if _arch is None else _arch
+    # SM90 has no FP8 MMA path here. fp16/bf16 Q with an fp8 KV
+    # cache is cast to fp16 in-kernel instead. bf16 Q is narrowed to fp16 too, so |q| above
+    # 65504 overflows to inf (Gemma-4's QK-norm keeps Q far below that).
+    fp8_kv_dequant = (
+        arch // 10 == 9
+        and q is not None
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and not qk_blockscaled
+    )
+    if fp8_kv_dequant:
+        _check_fp8_kv_dequant_args(
+            k=k, v=v, qv=qv, page_table=page_table,
+            block_sparse_tensors=block_sparse_tensors, mma_pv_is_rs=mma_pv_is_rs,
+        )
+        assert k.dtype == v.dtype, "k and v must have the same dtype"
+    elif not qk_blockscaled:
         assert all(t is None or t.dtype == v.dtype for t in (q, k, qv)), (
             "q, k, v, and qv must have the same dtype"
         )
@@ -828,7 +868,6 @@ def _flash_attn_fwd(
                 learnable_sink,
             )
         ), "inputs must be on CUDA device"
-    arch = _get_device_arch() if _arch is None else _arch
     assert arch // 10 in [8, 9, 10, 11, 12], "Unsupported compute capability. Supported: 8.x, 9.x, 10.x, 11.x, 12.x"
     if arch // 10 == 12 and page_table is not None and score_mod is not None and aux_tensors:
         raise NotImplementedError("SM12x paged KV does not support custom score_mod with aux_tensors")
@@ -848,8 +887,8 @@ def _flash_attn_fwd(
         if arch // 10 != 10:
             raise NotImplementedError("QK MXFP8 requires SM100-family hardware")
 
-    is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    if is_fp8 and requires_grad:
+    is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and not fp8_kv_dequant
+    if (is_fp8 or fp8_kv_dequant) and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
     out_torch_dtype = torch.bfloat16 if is_fp8 or qk_blockscaled else q_dtype
     device = v.device
@@ -900,7 +939,8 @@ def _flash_attn_fwd(
                 lse.copy_(learnable_sink if qv is not None else learnable_sink[:, None])
         return out, lse, None, None, None
 
-    dtype = torch2cute_dtype_map[q_dtype]
+    # fp8 -> fp16 is a single cvt on SM90, so FP8-KV computes in fp16 for any Q dtype.
+    dtype = torch2cute_dtype_map[torch.float16 if fp8_kv_dequant else q_dtype]
     if is_fp8:
         assert arch // 10 == 10, "FP8 is only supported on SM100 (compute capability 10.x) for FA4 CuTe."
     use_block_sparsity = block_sparse_tensors is not None
@@ -962,7 +1002,9 @@ def _flash_attn_fwd(
         has_mask_mod=mask_mod is not None,
         has_learnable_sink=learnable_sink is not None, has_lse=lse is not None,
         tile_mn=tile_mn, num_splits=num_splits, seqlen_k_per_split=seqlen_k_per_split,
-        requested_mma_pv_is_rs=mma_pv_is_rs, requested_intra_wg_overlap=intra_wg_overlap,
+        # FP8-KV needs RS PV (an explicit False was rejected above).
+        requested_mma_pv_is_rs=True if fp8_kv_dequant else mma_pv_is_rs,
+        requested_intra_wg_overlap=intra_wg_overlap,
         disable_scheduler_metadata=disable_scheduler_metadata,
         seqlen_k_capacity=k_capacity,
         requires_grad=requires_grad or any(t.requires_grad for t in aux_tensors or ()),
@@ -977,6 +1019,12 @@ def _flash_attn_fwd(
     )
     # The config is chosen; from here on the window only reaches the kernels, so use the clamped sides.
     window_size_left, window_size_right = kernel_window_left, kernel_window_right
+    if fp8_kv_dequant and not config.mma_pv_is_rs:
+        # An explicit config bypasses the request above.
+        _check_fp8_kv_dequant_args(
+            k=k, v=v, qv=qv, page_table=page_table,
+            block_sparse_tensors=block_sparse_tensors, mma_pv_is_rs=False,
+        )
     num_splits = config.num_splits
     mla_kernel = config.kernel if isinstance(config, MlaFwdConfig) else None
     mla_1cta = mla_kernel in ("1cta", "1cta_kb64")
@@ -1339,6 +1387,10 @@ def _flash_attn_fwd(
         tensormap_workspace is not None,
     )
 
+    if fp8_kv_dequant:
+        # dtype is the MMA dtype; FP8-KV also varies the Q/O and K/V tensor dtypes.
+        compile_key += ("fp8_kv_dequant", q_dtype, v.dtype)
+
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
@@ -1456,7 +1508,8 @@ def _flash_attn_fwd(
                 pack_gqa=config.pack_gqa,
                 tile_m=config.tile_m,
                 tile_n=config.tile_n,
-                num_stages=sm90_fwd_num_stages(head_dim, head_dim_v),
+                # FP8-KV casts into slot 0 of sK/sV behind one fp8 staging slot.
+                num_stages=1 if fp8_kv_dequant else sm90_fwd_num_stages(head_dim, head_dim_v),
                 Q_in_regs=False,
                 intra_wg_overlap=config.intra_wg_overlap,
                 mma_pv_is_rs=config.mma_pv_is_rs,
@@ -1467,6 +1520,7 @@ def _flash_attn_fwd(
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 is_split_kv=is_split_kv,
                 registers=config.registers,
+                fp8_kv_dequant=fp8_kv_dequant,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -1642,7 +1696,7 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink_tensor,
             ]
-            if arch // 10 in [10, 11]:
+            if arch // 10 in [9, 10, 11]:
                 compile_args.append(descale_tensors_tensor)
             compile_args.extend([
                 sparse_tensors,
@@ -1692,6 +1746,8 @@ def _flash_attn_fwd(
                 t.view(torch.uint8) if t is not None else None
                 for t in (q_call, k_call, v_call, qv_call)
             ]
+        elif fp8_kv_dequant:
+            k_call, v_call = k_call.view(torch.uint8), v_call.view(torch.uint8)
         descale_tensors = DescaleTensors(*descales) if has_descale else None
         if qv is not None:
             _flash_attn_fwd.compile_cache[compile_key](
@@ -1733,7 +1789,7 @@ def _flash_attn_fwd(
                 window_size_right,
                 learnable_sink,
             ]
-            if arch // 10 in [10, 11]:
+            if arch // 10 in [9, 10, 11]:
                 call_args.append(descale_tensors)
             call_args.extend([
                 (
