@@ -668,6 +668,7 @@ def _flash_attn_fwd(
     gather_bwd_recompute_p: bool = False,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
+    score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -684,6 +685,12 @@ def _flash_attn_fwd(
         lse: Optional pre-allocated log-sum-exp tensor. If None, will be allocated when needed.
         aux_tensors: Some score_mods will want to read from global aux_tensors. This is how we thread them through to the inner kernel.
         aux_scalars: Runtime scalar captures used by score_mod or mask_mod.
+        score_mod_window: Optional (left, right), in window_size's convention (None = unbounded
+            on that side). A promise that score_mod returns the score unchanged outside that
+            window, e.g. a relative bias that is zero beyond some distance. A kernel may then
+            skip score_mod on K/V blocks entirely outside it; one that does not is still
+            correct. Compile-time: each window compiles its own kernel. Used by the SM90
+            forward without block sparsity; ignored elsewhere.
         scales: Dequantization scales of low-precision Q/K/V (see TensorwiseScales and
             BlockScales). BlockScales give BF16 output and support only dense, unsplit,
             forward-only attention. BlockScales.v selects native MXFP8 PV with e4m3 V, which
@@ -692,6 +699,15 @@ def _flash_attn_fwd(
             else a FwdConfig.
     """
     aux_scalars = tuple(aux_scalars) if aux_scalars else None
+    if score_mod_window is not None:
+        # Checked before softcap becomes a score_mod: softcap is not the identity anywhere.
+        if score_mod is None:
+            raise ValueError("score_mod_window requires a score_mod")
+        score_mod_window = tuple(score_mod_window)
+        if len(score_mod_window) != 2 or not all(
+            w is None or isinstance(w, int) for w in score_mod_window
+        ):
+            raise ValueError("score_mod_window must be (left, right) of ints or None")
     requires_grad = any(
         t is not None and t.requires_grad for t in (q, k, v, qv, learnable_sink)
     )
@@ -1287,6 +1303,7 @@ def _flash_attn_fwd(
         num_head_kv if qv is not None else None,  # MLA kernels specialize on nheads_kv
         causal,
         score_mod_hash,
+        score_mod_window,
         mask_mod_hash,
         use_block_sparsity,
         block_sparse_broadcast_pattern,
@@ -1462,6 +1479,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                score_mod_window=score_mod_window if not use_block_sparsity else None,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
