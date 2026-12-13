@@ -33,6 +33,7 @@ from flash_attn.cute.config import (
     config_kv_subtile_factor,
     select_bwd_config,
     select_fwd_config,
+    sm90_fwd_num_stages,
     select_mla_fwd_config,
     sparse_mla_qhead_tile,
     SWAPAB,
@@ -139,11 +140,15 @@ def _validate_head_dims(head_dim: int, head_dim_v: int, compute_capability: int,
     is_hdim256_shape = head_dim == 256 and head_dim_v == 256
     is_standard_range = 8 <= head_dim <= 128 and 8 <= head_dim_v <= 128
 
-    is_sm90_range = 8 <= head_dim <= 256 and 8 <= head_dim_v <= 256
+    # SM90 also serves head_dim == head_dim_v == 512.
+    is_sm90_range = (8 <= head_dim <= 256 and 8 <= head_dim_v <= 256) or (
+        head_dim == head_dim_v == 512
+    )
     if compute_capability == 9:
         assert is_sm90_range and head_dim % alignment == 0 and head_dim_v % alignment == 0, (
             f"(head_dim, head_dim_v)=({head_dim}, {head_dim_v}) is not supported on SM90. "
-            f"head_dim and head_dim_v must be between 8 and 256 and divisible by {alignment}."
+            f"head_dim and head_dim_v must be between 8 and 256 and divisible by {alignment}, "
+            "or both equal to 512."
         )
     elif compute_capability in [10, 11]:
         assert (is_standard_range or is_deepseek_shape or is_deepseek_mla_absorbed_shape or is_hdim256_shape) and head_dim % alignment == 0 and head_dim_v % alignment == 0, (
@@ -1451,8 +1456,9 @@ def _flash_attn_fwd(
                 pack_gqa=config.pack_gqa,
                 tile_m=config.tile_m,
                 tile_n=config.tile_n,
-                # num_stages=1,
-                num_stages=2,
+                num_stages=sm90_fwd_num_stages(
+                    config.tile_m, config.tile_n, config.mma_pv_is_rs, head_dim, head_dim_v
+                ),
                 Q_in_regs=False,
                 intra_wg_overlap=config.intra_wg_overlap,
                 mma_pv_is_rs=config.mma_pv_is_rs,
