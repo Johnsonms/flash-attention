@@ -403,9 +403,11 @@ class FlashAttentionForwardSm100:
         self.is_persistent = self.dynamic_persistent or self.is_static_persistent
         # FwdConfig owns the SMEM layout (config.select_sm100_smem_layout); validate_fwd_config
         # checks it fits, and __call__ asserts the resulting SharedStorage does.
-        self.overlap_sO_sQ = config.overlap_sO_sQ
-        # Prototype: the staged rel_bias buffer takes one K/V stage.
-        self.kv_stage = config.kv_stage - (1 if staged_rel_bias_extent is not None else 0)
+        # Prototype: the staged rel_bias buffer takes the room of an O buffer aliased with Q.
+        self.overlap_sO_sQ = config.overlap_sO_sQ or staged_rel_bias_extent is not None
+        self.kv_stage = config.kv_stage
+        # Columns staged per pass: 64 halves the exposed load latencies of 32 (measured on SM103).
+        self.rel_bias_chunk = 64
         assert 2 <= self.kv_stage <= SM100_MAX_KV_STAGE, f"kv_stage={self.kv_stage}"
         self.s_stage = 2
         assert self.s_stage >= self.q_stage
@@ -1076,9 +1078,10 @@ class FlashAttentionForwardSm100:
         sf_overlap_mbar_size = 4 if const_expr(self.sf_overlap) else 0
         sfp_size = 512 if const_expr(self.pv_blockscaled) else 0
         ones_size = cute.cosize(ones_fp8.smem_layout) if const_expr(ones_fp8 is not None) else 0
-        # Per softmax warp: 32 rows x 32 BF16 columns, row stride 17 words (conflict-free row reads).
+        # Per softmax warp: 32 rows x chunk BF16 columns, odd row stride in words (conflict-free).
         rel_bias_stage_size = (
-            self.q_stage * 4 * 32 * 34 if const_expr(self.staged_rel_bias_extent is not None) else 0
+            self.q_stage * 4 * 32 * (self.rel_bias_chunk + 2)
+            if const_expr(self.staged_rel_bias_extent is not None) else 0
         )
         onesb_size = cute.cosize(ones_bf16.smem_layout) if const_expr(ones_bf16 is not None) else 0
         ones_align = SM100_PV_ONES_ALIGN_BYTES if const_expr(self.pv_ones_sum) else 128
@@ -1556,7 +1559,7 @@ class FlashAttentionForwardSm100:
         sScale = storage.sScale.get_tensor(cute.make_layout(self.s_p_o_stage * self.m_block_size * self.num_stats))
         sRelBias = None
         if const_expr(self.staged_rel_bias_extent is not None):
-            sRelBias = storage.sRelBias.get_tensor(cute.make_layout((32 * 34, 4, self.q_stage)))
+            sRelBias = storage.sRelBias.get_tensor(cute.make_layout((32 * (self.rel_bias_chunk + 2), 4, self.q_stage)))
 
         thr_mma_qk = tiled_mma_qk.get_slice(mma_tile_coord_v)
         thr_mma_pv = tiled_mma_pv.get_slice(mma_tile_coord_v)
@@ -4580,21 +4583,24 @@ class FlashAttentionForwardSm100:
         bias = aux_data.tensors[0]
         offset = seqlen.seqlen_k - seqlen.seqlen_q
         n_vals = const_expr(cute.size(tSrS_t2r.shape))
-        for chunk in cutlass.range_constexpr(n_vals // 32):
-            kv = n_block * self.n_block_size + chunk * 32 + lane
+        width = const_expr(self.rel_bias_chunk)
+        stride = const_expr(width + 2)
+        for chunk in cutlass.range_constexpr(n_vals // width):
             for r in cutlass.range_constexpr(32):
                 q_r = cute.arch.shuffle_sync(q_idx, r)
                 h_r = cute.arch.shuffle_sync(h_idx, r)
-                rel = q_r + offset - kv
-                value = cutlass.BFloat16(0.0)
-                if rel >= 0 and rel < extent:
-                    value = cutlass.BFloat16(bias[seqlen.offset_q + q_r, h_r, rel])
-                sRelBiasWarp[r * 34 + lane] = value
+                for t in cutlass.range_constexpr(width // 32):
+                    kv = n_block * self.n_block_size + chunk * width + t * 32 + lane
+                    rel = q_r + offset - kv
+                    value = cutlass.BFloat16(0.0)
+                    if rel >= 0 and rel < extent:
+                        value = cutlass.BFloat16(bias[seqlen.offset_q + q_r, h_r, rel])
+                    sRelBiasWarp[r * stride + t * 32 + lane] = value
             cute.arch.sync_warp()
-            for j in cutlass.range_constexpr(32):
-                i = chunk * 32 + j
-                col = tScS_t2r[i][1] - n_block * self.n_block_size - chunk * 32
-                tSrS_t2r[i] = tSrS_t2r[i] * softmax.softmax_scale + Float32(sRelBiasWarp[lane * 34 + col])
+            for j in cutlass.range_constexpr(width):
+                i = chunk * width + j
+                col = tScS_t2r[i][1] - n_block * self.n_block_size - chunk * width
+                tSrS_t2r[i] = tSrS_t2r[i] * softmax.softmax_scale + Float32(sRelBiasWarp[lane * stride + col])
             cute.arch.sync_warp()
 
     @cute.jit
