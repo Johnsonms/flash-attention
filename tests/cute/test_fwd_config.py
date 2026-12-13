@@ -335,8 +335,12 @@ def test_explicit_dynamic_varlen_config_validation(changes, match):
         (_DECODE, 128, 128),
         ({**_DECODE, "max_seqlen_k": 8192}, 64, 128),
         ({"requested_num_splits": None}, 1, 128),
-        # Only SM100/SM110 implement SplitKV.
-        ({**_DECODE, "device_arch": 90}, 1, 128),
+        # SM90 splits automatically too: one head over 16K is a sparse grid with a long span,
+        # so the decode policy keeps the occupancy heuristic.
+        ({**_DECODE, "device_arch": 90}, 128, 128),
+        # A short span over a dense grid stays unsplit on SM90.
+        ({**_DECODE, "device_arch": 90, "num_heads": 32, "num_heads_kv": 32, "batch_size": 8,
+          "max_seqlen_k": 2048}, 1, 128),
         # Diff-head SplitKV reselects: tile_n=64 for long KV, no split for short KV.
         ({**_DECODE, **_HD192, "requested_num_splits": 4}, 128, 64),
         ({**_DECODE, **_HD192, "requested_num_splits": 4, "max_seqlen_k": 1024}, 1, 128),

@@ -233,6 +233,18 @@ def num_splits_heuristic(
     return max(1, min(num_sms // total_mblocks, max_splits, num_n_blocks))
 
 
+def num_splits_heuristic_sm90_decode(total_mblocks, num_SMs, num_n_blocks, max_splits):
+    """Conservative short-span decode policy; host-side bounds only.
+
+    A short span (at most 32 KV tiles) with at least a quarter-SM wave of independent
+    query/head blocks amortizes poorly across split/reduce launches: keep it unsplit. Sparse
+    grids and longer spans keep the occupancy heuristic. A policy, not an autotuned optimum.
+    """
+    if num_n_blocks <= 32 and total_mblocks * 4 >= num_SMs:
+        return 1
+    return max(1, num_splits_heuristic(total_mblocks, num_SMs, num_n_blocks, max_splits))
+
+
 def fixed_seqlen_k_num_splits(inputs: FwdHeuristicInputs) -> int:
     """Return the minimum split count required by a fixed KV extent."""
     seqlen_k_per_split = inputs.seqlen_k_per_split
@@ -1881,8 +1893,25 @@ def _select_fwd_config(inputs: FwdHeuristicInputs) -> FwdConfig:
     num_n_blocks = ceil_div(seqlen_k_loaded, tile_n)
     if inputs.requested_num_splits is not None:
         num_splits = max(1, inputs.requested_num_splits)
+    elif device_capacity == 9 and inputs.mxfp8_path is None:
+        # SM90 picks the count automatically, with the conservative decode policy at
+        # max_seqlen_q == 1. SM90 SplitKV rejects block sparsity, seqlen_k_per_split and
+        # caller-built scheduler metadata, so those stay unsplit.
+        if (
+            inputs.use_block_sparsity
+            or inputs.seqlen_k_per_split is not None
+            or inputs.has_caller_scheduler_metadata
+        ):
+            num_splits = 1
+        else:
+            split_selector = (
+                num_splits_heuristic_sm90_decode
+                if inputs.max_seqlen_q == 1
+                else num_splits_heuristic
+            )
+            num_splits = split_selector(total_mblocks, inputs.num_sms, num_n_blocks, 128)
     elif not is_sm100_family or inputs.mxfp8_path is not None:
-        # Only SM100/SM110 split automatically, and MXFP8 forward is unsplit.
+        # Only SM90 and SM100/SM110 split automatically, and MXFP8 forward is unsplit.
         num_splits = 1
     else:
         num_splits = num_splits_heuristic(total_mblocks, inputs.num_sms, num_n_blocks, 128)
