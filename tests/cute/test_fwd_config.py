@@ -29,6 +29,7 @@ from flash_attn.cute.config import (
     sm100_smem_capacity,
     sm100_uneven_kv_smem,
     SM90_SMEM_BYTES,
+    sm90_fwd_num_stages,
     sm90_fwd_tile_smem_bytes,
     validate_fwd_config,
 )
@@ -1254,12 +1255,18 @@ def test_block_sparse_noncausal_claims_tiles_dynamically(dims):
     assert causal_sparse.use_clc_scheduler and not causal_sparse.lpt_global
 
 
-# H100: at head dim 256, (128, 80) launches; (128, 128) failed at launch (cudaErrorInvalidValue).
-@pytest.mark.parametrize(("tile", "smem_bytes"), [((128, 80), 230400), ((128, 128), 328704)])
-def test_sm90_fwd_rejects_tile_over_shared_memory(tile, smem_bytes):
+# H100 at head dim 256: (128, 80) launches with two K/V stages; (128, 128) needs 328704 bytes
+# with two (it failed at launch, cudaErrorInvalidValue) and runs with one; (128, 176) fits with
+# neither. The stage count is the most of (2, 1) that fits.
+@pytest.mark.parametrize(
+    ("tile", "num_stages", "smem_bytes"),
+    [((128, 80), 2, 230400), ((128, 128), 1, 197632), ((128, 176), 1, 246784)],
+)
+def test_sm90_fwd_rejects_tile_over_shared_memory(tile, num_stages, smem_bytes):
     inputs = make_inputs(device_arch=90, **_HD256)
     inputs = inputs._replace(requested_tile_m=tile[0], requested_tile_n=tile[1])
-    assert sm90_fwd_tile_smem_bytes(*tile, True, 256, 256) == smem_bytes
+    assert sm90_fwd_num_stages(*tile, True, 256, 256) == num_stages
+    assert sm90_fwd_tile_smem_bytes(*tile, True, 256, 256, num_stages) == smem_bytes
     if smem_bytes <= SM90_SMEM_BYTES:
         config = select_fwd_config(inputs)
         assert (config.tile_m, config.tile_n, config.mma_pv_is_rs) == (*tile, True)

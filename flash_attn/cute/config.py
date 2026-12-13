@@ -293,9 +293,11 @@ def select_sm90_tile(
     elif head_dim <= 192:
         tile_n = 96 if is_local else (128 if head_dim_v <= 128 else 112)
         return 128, tile_n, True, True
-    else:  # hdim 256
+    elif head_dim <= 256:
         tile_n = 64 if is_local else 80
         return 128, tile_n, True, True
+    else:  # hdim 512: 64x64, P through smem, two MMA warpgroups on N
+        return 64, 64, False, True
 
 
 def fit_tile_to_block_sparsity(
@@ -706,8 +708,14 @@ SM90_TMA_REGISTERS = {
 }
 
 
+def sm90_num_mma_warp_groups(tile_m: int, head_dim: int, head_dim_v: int) -> int:
+    """MMA warpgroups of the SM90 forward: one per 64 Q rows, two along N at hdim 512."""
+    # See FlashAttentionForwardSm90._get_tiled_mma.
+    return tile_m // 64 * (2 if max(head_dim, head_dim_v) > 256 else 1)
+
+
 def select_sm90_registers(inputs: FwdHeuristicInputs, *, tile_m: int, tile_n: int) -> Sm90Registers:
-    num_mma_warp_groups = tile_m // 64
+    num_mma_warp_groups = sm90_num_mma_warp_groups(tile_m, inputs.head_dim, inputs.head_dim_v)
     tma_q = not (inputs.pack_gqa and tile_m % inputs.qhead_per_kvhead != 0)
     tma_kv = inputs.page_size in (None, tile_n)
     # A cp.async Q or KV producer needs more registers.
@@ -757,7 +765,7 @@ def check_register_record(registers: object, expected: type, kernel: str) -> Non
         raise ValueError(f"Register counts must be multiples of 8 in [24, 256], got {registers}")
 
 
-def validate_registers(config: "FwdConfig") -> None:
+def validate_registers(config: "FwdConfig", inputs: "FwdHeuristicInputs") -> None:
     """Reject register splits the kernels cannot apply with setmaxnreg."""
     registers = config.registers
     expected = {9: Sm90Registers, 10: Sm100Registers, 11: Sm100Registers}.get(
@@ -767,7 +775,9 @@ def validate_registers(config: "FwdConfig") -> None:
     if registers is None:
         return
     if isinstance(registers, Sm90Registers):
-        num_mma_warp_groups = config.tile_m // 64
+        num_mma_warp_groups = sm90_num_mma_warp_groups(
+            config.tile_m, inputs.head_dim, inputs.head_dim_v
+        )
         launch = 65536 // (128 * (num_mma_warp_groups + 1))
         budget = num_mma_warp_groups * registers.mma + registers.producer
         if not registers.producer <= launch <= registers.mma:
@@ -2231,12 +2241,15 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
         if capacity == 9 and config.tile_m not in (64, 128, 192):
             raise ValueError(f"SM90 tile_m must be 64, 128, or 192, got {config.tile_m}")
         if capacity == 9:
-            smem_bytes = sm90_fwd_tile_smem_bytes(
+            sm90_tile = (
                 config.tile_m,
                 config.tile_n,
                 config.mma_pv_is_rs,
                 inputs.head_dim,
                 inputs.head_dim_v,
+            )
+            smem_bytes = sm90_fwd_tile_smem_bytes(
+                *sm90_tile, num_stages=sm90_fwd_num_stages(*sm90_tile)
             )
             if smem_bytes > SM90_SMEM_BYTES:  # otherwise the launch fails (cudaErrorInvalidValue)
                 raise ValueError(
@@ -2265,7 +2278,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
                 f"SM{capacity} forward does not support SM100-only options: "
                 + ", ".join(f"{n}={getattr(config, n)} (needs {neutral[n]})" for n in mismatched)
             )
-        validate_registers(config)
+        validate_registers(config, inputs)
         return
 
     if config.ex2_emu_freq < 0 or config.ex2_emu_start_frg < 0:
@@ -2356,7 +2369,7 @@ def validate_fwd_config(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
     ):
         raise ValueError("2CTA instructions are not supported for this forward problem")
     validate_sm100_smem_layout(config, inputs)
-    validate_registers(config)
+    validate_registers(config, inputs)
 
 
 def validate_sm100_smem_layout(config: FwdConfig, inputs: FwdHeuristicInputs) -> None:
@@ -3628,14 +3641,18 @@ SM90_SMEM_BYTES = 227 * 1024
 
 
 def sm90_fwd_tile_smem_bytes(
-    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+    tile_m: int,
+    tile_n: int,
+    mma_pv_is_rs: bool,
+    head_dim: int,
+    head_dim_v: int,
+    num_stages: int = 2,
 ) -> int:
     """Bytes of FlashAttentionForwardSm90's SharedStorage (_get_shared_storage_cls), in order.
 
-    As the interface builds it: num_stages=2, Q_in_regs=False, 2-byte elements.
+    For num_stages K/V stages, Q_in_regs=False and 2-byte elements, as the interface builds it.
     """
     element_bytes = 2  # FP16 / BF16
-    num_stages = 2
     tile_hdim, tile_hdimv = round_up(head_dim, 16), round_up(head_dim_v, 16)
     buffers = (  # (bytes, alignment)
         (8 * 2, 8),  # Q mbarriers
@@ -3650,6 +3667,20 @@ def sm90_fwd_tile_smem_bytes(
     for size, align in buffers:
         total = round_up(total, align) + size
     return round_up(total, 1024)  # the struct's size is a multiple of its alignment
+
+
+def sm90_fwd_num_stages(
+    tile_m: int, tile_n: int, mma_pv_is_rs: bool, head_dim: int, head_dim_v: int
+) -> int:
+    """K/V pipeline stages of the SM90 forward: the most, of (2, 1), whose shared-memory layout
+    fits SM90_SMEM_BYTES (1 when neither fits; the forward validator then rejects the tile)."""
+    for num_stages in (2, 1):
+        smem_bytes = sm90_fwd_tile_smem_bytes(
+            tile_m, tile_n, mma_pv_is_rs, head_dim, head_dim_v, num_stages
+        )
+        if smem_bytes <= SM90_SMEM_BYTES:
+            return num_stages
+    return 1
 
 
 def sm90_bwd_smem_bytes(config: BwdConfig, tile_hdim: int, tile_hdimv: int) -> int:
