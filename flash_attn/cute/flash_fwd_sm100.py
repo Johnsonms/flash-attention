@@ -226,6 +226,7 @@ class FlashAttentionForwardSm100:
         kv_subtile_factor: int = 1,
         score_mod: cutlass.Constexpr | None = None,
         score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
+        staged_rel_bias_extent: Optional[int] = None,
         mask_mod: cutlass.Constexpr | None = None,
         has_aux_tensors: cutlass.Constexpr = False,
         paged_kv_non_tma: bool = False,
@@ -360,6 +361,10 @@ class FlashAttentionForwardSm100:
         # this window, so unmasked K/V blocks outside it skip score_mod (score_mod_n_blocks).
         assert score_mod_window is None or score_mod is not None
         self.score_mod_window = score_mod_window
+        # Prototype: score_mod is the banded relative bias aux_tensors[0][offset_q + q, h, q - k]
+        # for 0 <= q - k < extent; the softmax warps stage it through shared memory instead.
+        self.staged_rel_bias_extent = staged_rel_bias_extent
+        assert staged_rel_bias_extent is None or (score_mod is not None and has_aux_tensors)
         self.mask_mod = mask_mod
         self.score_vec_size: cutlass.Constexpr = getattr(
             score_mod, "__vec_size__", 1 if cutlass.const_expr(has_aux_tensors) else 2
@@ -399,7 +404,8 @@ class FlashAttentionForwardSm100:
         # FwdConfig owns the SMEM layout (config.select_sm100_smem_layout); validate_fwd_config
         # checks it fits, and __call__ asserts the resulting SharedStorage does.
         self.overlap_sO_sQ = config.overlap_sO_sQ
-        self.kv_stage = config.kv_stage
+        # Prototype: the staged rel_bias buffer takes one K/V stage.
+        self.kv_stage = config.kv_stage - (1 if staged_rel_bias_extent is not None else 0)
         assert 2 <= self.kv_stage <= SM100_MAX_KV_STAGE, f"kv_stage={self.kv_stage}"
         self.s_stage = 2
         assert self.s_stage >= self.q_stage
@@ -1070,6 +1076,10 @@ class FlashAttentionForwardSm100:
         sf_overlap_mbar_size = 4 if const_expr(self.sf_overlap) else 0
         sfp_size = 512 if const_expr(self.pv_blockscaled) else 0
         ones_size = cute.cosize(ones_fp8.smem_layout) if const_expr(ones_fp8 is not None) else 0
+        # Per softmax warp: 32 rows x 32 BF16 columns, row stride 17 words (conflict-free row reads).
+        rel_bias_stage_size = (
+            self.q_stage * 4 * 32 * 34 if const_expr(self.staged_rel_bias_extent is not None) else 0
+        )
         onesb_size = cute.cosize(ones_bf16.smem_layout) if const_expr(ones_bf16 is not None) else 0
         ones_align = SM100_PV_ONES_ALIGN_BYTES if const_expr(self.pv_ones_sum) else 128
         # Track the FP32 sum for LSE or the FP32 normalizer.
@@ -1124,6 +1134,7 @@ class FlashAttentionForwardSm100:
             sSFP: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E8M0FNU, sfp_size], 128]
             sOnes: cute.struct.Align[cute.struct.MemRange[cutlass.Float8E4M3FN, ones_size], ones_align]
             sOnesB: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, onesb_size], ones_align]
+            sRelBias: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, rel_bias_stage_size], 128]
 
         self.shared_storage = SharedStorage
         smem_capacity = sm100_smem_capacity(self.arch.major * 10 + self.arch.minor)
@@ -1543,6 +1554,9 @@ class FlashAttentionForwardSm100:
                     )
             cute.arch.fence_view_async_shared()
         sScale = storage.sScale.get_tensor(cute.make_layout(self.s_p_o_stage * self.m_block_size * self.num_stats))
+        sRelBias = None
+        if const_expr(self.staged_rel_bias_extent is not None):
+            sRelBias = storage.sRelBias.get_tensor(cute.make_layout((32 * 34, 4, self.q_stage)))
 
         thr_mma_qk = tiled_mma_qk.get_slice(mma_tile_coord_v)
         thr_mma_pv = tiled_mma_pv.get_slice(mma_tile_coord_v)
@@ -1824,6 +1838,7 @@ class FlashAttentionForwardSm100:
                 descale_tensors=descale_tensors,
                 thr_mma_qk=thr_mma_qk,
                 sScale=sScale,
+                sRelBias=sRelBias,
                 mLSE=mLSE,
                 pipeline_s_p_o=pipeline_s_p_o,
                 pipeline_p_lastsplit=pipeline_p_lastsplit,
@@ -2814,6 +2829,7 @@ class FlashAttentionForwardSm100:
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         tile_scheduler=None,
         tOnes: cute.Tensor | None = None,
+        sRelBias: cute.Tensor | None = None,
     ):
         """Compute softmax on attention scores from QK matrix multiplication.
 
@@ -3029,6 +3045,7 @@ class FlashAttentionForwardSm100:
                 head_divmod=head_divmod,
                 delayed_sum=delayed_sum,
                 n_block_min=n_block_min,
+                sRelBiasWarp=None if const_expr(sRelBias is None) else sRelBias[None, warp_idx, stage],
             )
 
             softmax_step_masked = softmax_step
@@ -3263,6 +3280,7 @@ class FlashAttentionForwardSm100:
         n_block_min: Int32 | None = None,
         tile_last: cutlass.Constexpr[bool | None] = None,
         skip_score_mod: cutlass.Constexpr[bool] = False,
+        sRelBiasWarp: cute.Tensor | None = None,
     ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
         """Update online-softmax statistics and publish P for one KV block.
 
@@ -3335,6 +3353,11 @@ class FlashAttentionForwardSm100:
                 # Outside score_mod_window score_mod is the identity, but the softmax scale it
                 # is applied after (compute_softmax_scale_log2) still is.
                 tSrS_t2r.store(tSrS_t2r.load() * softmax.softmax_scale)
+            elif const_expr(self.staged_rel_bias_extent is not None):
+                self.apply_staged_rel_bias(
+                    tSrS_t2r, thr_tmem_load, thr_mma_qk, head_idx, m_block, n_block, softmax,
+                    seqlen, aux_data, head_divmod, sRelBiasWarp,
+                )
             elif const_expr(self.score_mod is not None):
                 self.apply_score_mod(
                     tSrS_t2r,
@@ -4531,6 +4554,48 @@ class FlashAttentionForwardSm100:
     #     cute.arch.barrier_arrive(
     #         barrier_id=int(NamedBarrierFwdSm100.WarpSchedulerWG1) + next_wg, number_of_threads=2 * 128,
     #     )
+
+    @cute.jit
+    def apply_staged_rel_bias(
+        self, tSrS_t2r, thr_tmem_load, thr_mma_qk, head_idx, m_block, n_block, softmax,
+        seqlen: SeqlenInfoQK, aux_data: AuxData, head_divmod, sRelBiasWarp: cute.Tensor,
+    ):
+        """scores * softmax_scale + rel_bias, the rel_bias read through shared memory.
+
+        Each thread holds one row, so a direct read is a 32-row gather per warp load. Instead the
+        warp copies, per 32-column chunk, its 32 rows' bias with lanes along the columns, then
+        each thread reads its own row.
+        """
+        extent = self.staged_rel_bias_extent
+        cS = cute.make_identity_tensor((self.m_block_size, self.n_block_size))
+        cS = cute.domain_offset((m_block * self.m_block_size, n_block * self.n_block_size), cS)
+        tScS_t2r = thr_tmem_load.partition_D(thr_mma_qk.partition_C(cS)[(None, None), 0, 0])
+        q_idx = tScS_t2r[0][0]
+        h_idx = head_idx
+        if const_expr(self.pack_gqa):
+            q_idx, head_offset = divmod(q_idx, head_divmod)
+            h_idx = head_idx * self.qhead_per_kvhead + head_offset
+        q_idx = utils.clamp_index(q_idx, seqlen.seqlen_q)
+        lane = cute.arch.lane_idx()
+        bias = aux_data.tensors[0]
+        offset = seqlen.seqlen_k - seqlen.seqlen_q
+        n_vals = const_expr(cute.size(tSrS_t2r.shape))
+        for chunk in cutlass.range_constexpr(n_vals // 32):
+            kv = n_block * self.n_block_size + chunk * 32 + lane
+            for r in cutlass.range_constexpr(32):
+                q_r = cute.arch.shuffle_sync(q_idx, r)
+                h_r = cute.arch.shuffle_sync(h_idx, r)
+                rel = q_r + offset - kv
+                value = cutlass.BFloat16(0.0)
+                if rel >= 0 and rel < extent:
+                    value = cutlass.BFloat16(bias[seqlen.offset_q + q_r, h_r, rel])
+                sRelBiasWarp[r * 34 + lane] = value
+            cute.arch.sync_warp()
+            for j in cutlass.range_constexpr(32):
+                i = chunk * 32 + j
+                col = tScS_t2r[i][1] - n_block * self.n_block_size - chunk * 32
+                tSrS_t2r[i] = tSrS_t2r[i] * softmax.softmax_scale + Float32(sRelBiasWarp[lane * 34 + col])
+            cute.arch.sync_warp()
 
     @cute.jit
     def score_mod_n_blocks(self, seqlen: SeqlenInfoQK, q_block: Int32):

@@ -669,6 +669,7 @@ def _flash_attn_fwd(
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
     score_mod_window: Optional[Tuple[Optional[int], Optional[int]]] = None,
+    _staged_rel_bias_extent: Optional[int] = None,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -1304,6 +1305,7 @@ def _flash_attn_fwd(
         causal,
         score_mod_hash,
         score_mod_window,
+        _staged_rel_bias_extent,
         mask_mod_hash,
         use_block_sparsity,
         block_sparse_broadcast_pattern,
@@ -1587,6 +1589,12 @@ def _flash_attn_fwd(
                     **(
                         dict(score_mod_window=score_mod_window)
                         if score_mod_window is not None and not use_swapab and not use_block_sparsity
+                        else {}
+                    ),
+                    # Prototype: see FlashAttentionForwardSm100.apply_staged_rel_bias.
+                    **(
+                        dict(staged_rel_bias_extent=_staged_rel_bias_extent)
+                        if _staged_rel_bias_extent is not None and not use_swapab and not use_block_sparsity
                         else {}
                     ),
                 )

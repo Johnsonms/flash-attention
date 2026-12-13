@@ -130,3 +130,45 @@ def test_score_mod_window_rejects_bad_arguments(score_mod, window, match):
         _flash_attn_fwd(
             q, k, v, causal=True, score_mod=score_mod, aux_tensors=[bias], score_mod_window=window
         )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="the staged relative bias is an SM100 forward prototype",
+)
+@pytest.mark.parametrize("window", [None, 511])
+def test_staged_rel_bias_matches_score_mod(window):
+    """Prototype: the shared-memory staged relative bias gives the score_mod's bits."""
+    torch.manual_seed(0)
+    extent, heads, heads_kv, dim, lengths = 1024, 48, 8, 128, (2048, 700, 1500)
+    cu_seqlens = torch.tensor((0,) + lengths, device="cuda").cumsum(0).int()
+    total = int(cu_seqlens[-1])
+    q = torch.randn(total, heads, dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(total, heads_kv, dim, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(total, heads_kv, dim, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(total, heads, extent, device="cuda", dtype=torch.bfloat16)
+
+    @cute.jit
+    def varlen_rel_bias(scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+        rel = (q_idx + (seqlen_info.seqlen_k - seqlen_info.seqlen_q)) - kv_idx
+        rel_0 = rel[0]
+        rel_idx = rel_0 if rel_0 >= 0 else 0
+        rel_idx = rel_idx if rel_idx < extent else (extent - 1)
+        value = aux_tensors[0][(seqlen_info.offset_q + q_idx)[0], h_idx[0], rel_idx]
+        return scores + (Float32(value) if rel_0 == rel_idx else Float32(0.0))
+
+    def run(**kwargs):
+        return _flash_attn_fwd(
+            q, k, v, cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max(lengths), max_seqlen_k=max(lengths), causal=True,
+            window_size_left=window, window_size_right=0 if window is not None else None,
+            pack_gqa=False, score_mod=varlen_rel_bias, aux_tensors=[bias], return_lse=True,
+            **kwargs,
+        )[:2]
+
+    out, lse = run()
+    for kwargs in (dict(_staged_rel_bias_extent=extent),
+                   dict(_staged_rel_bias_extent=extent, score_mod_window=(extent - 1, 0))):
+        out_s, lse_s = run(**kwargs)
+        assert torch.equal(out, out_s)
+        assert torch.equal(lse, lse_s)
