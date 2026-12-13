@@ -418,6 +418,23 @@ def cp_async_4b(dst_smem: cute.Pointer, src_gmem: cute.Pointer, *, loc=None, ip=
 
 
 @dsl_user_op
+def cp_async_16b(dst_smem: cute.Pointer, src_gmem: cute.Pointer, *, loc=None, ip=None) -> None:
+    """cp.async of 16 bytes (L2 only), global to shared, without waiting."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst_smem.toint()).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(src_gmem.toint()).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.cg.shared.global [$0], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
 def smid(*, loc=None, ip=None) -> Int32:
     return Int32(
         llvm.inline_asm(

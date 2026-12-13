@@ -365,6 +365,7 @@ class FlashAttentionForwardSm100:
         # for 0 <= q - k < extent; the softmax warps stage it through shared memory instead.
         self.staged_rel_bias_extent = staged_rel_bias_extent
         assert staged_rel_bias_extent is None or (score_mod is not None and has_aux_tensors)
+        assert staged_rel_bias_extent is None or staged_rel_bias_extent % 8 == 0
         self.mask_mod = mask_mod
         self.score_vec_size: cutlass.Constexpr = getattr(
             score_mod, "__vec_size__", 1 if cutlass.const_expr(has_aux_tensors) else 2
@@ -406,9 +407,8 @@ class FlashAttentionForwardSm100:
         # Prototype: the staged rel_bias buffer takes the room of an O buffer aliased with Q.
         self.overlap_sO_sQ = config.overlap_sO_sQ or staged_rel_bias_extent is not None
         self.kv_stage = config.kv_stage
-        # Columns per staged chunk; two chunk buffers per softmax warp, so the copy of chunk c + 1
-        # (or of the block's first chunk, before its S is ready) overlaps the use of chunk c.
-        self.rel_bias_chunk = 32
+        # Columns staged per copy: the whole K/V block, copied one block ahead.
+        self.rel_bias_chunk = self.n_block_size
         assert 2 <= self.kv_stage <= SM100_MAX_KV_STAGE, f"kv_stage={self.kv_stage}"
         self.s_stage = 2
         assert self.s_stage >= self.q_stage
@@ -1079,9 +1079,9 @@ class FlashAttentionForwardSm100:
         sf_overlap_mbar_size = 4 if const_expr(self.sf_overlap) else 0
         sfp_size = 512 if const_expr(self.pv_blockscaled) else 0
         ones_size = cute.cosize(ones_fp8.smem_layout) if const_expr(ones_fp8 is not None) else 0
-        # Per softmax warp and buffer: 32 rows x (chunk + 2) BF16, an odd row stride in words.
+        # Per softmax warp: 32 rows x block BF16, 16-byte units XOR-swizzled by row // 8.
         rel_bias_stage_size = (
-            self.q_stage * 4 * 2 * 32 * (self.rel_bias_chunk + 2)
+            self.q_stage * 4 * 32 * self.rel_bias_chunk
             if const_expr(self.staged_rel_bias_extent is not None) else 0
         )
         onesb_size = cute.cosize(ones_bf16.smem_layout) if const_expr(ones_bf16 is not None) else 0
@@ -1561,7 +1561,7 @@ class FlashAttentionForwardSm100:
         sRelBias = None
         if const_expr(self.staged_rel_bias_extent is not None):
             sRelBias = storage.sRelBias.get_tensor(
-                cute.make_layout((32 * (self.rel_bias_chunk + 2), 2, 4, self.q_stage))
+                cute.make_layout((32 * self.rel_bias_chunk, 4, self.q_stage))
             )
 
         thr_mma_qk = tiled_mma_qk.get_slice(mma_tile_coord_v)
@@ -3025,6 +3025,11 @@ class FlashAttentionForwardSm100:
                 tile_block_count = n_block_max - n_block_min
                 has_work = self.process_work_tile(block_info, seqlen, n_block_min, n_block_max)
 
+            # The K/V block whose staged bias this warp has in flight (-1: none).
+            rel_pending = None
+            if const_expr(sRelBias is not None):
+                rel_pending = cute.make_rmem_tensor((1,), Int32)
+                rel_pending[0] = Int32(-1)
             softmax_step = partial(
                 self.softmax_step,
                 softmax=softmax,
@@ -3051,7 +3056,8 @@ class FlashAttentionForwardSm100:
                 head_divmod=head_divmod,
                 delayed_sum=delayed_sum,
                 n_block_min=n_block_min,
-                sRelBiasWarp=None if const_expr(sRelBias is None) else sRelBias[None, None, warp_idx, stage],
+                sRelBiasWarp=None if const_expr(sRelBias is None) else sRelBias[None, warp_idx, stage],
+                rel_pending=rel_pending,
             )
 
             softmax_step_masked = softmax_step
@@ -3287,6 +3293,7 @@ class FlashAttentionForwardSm100:
         tile_last: cutlass.Constexpr[bool | None] = None,
         skip_score_mod: cutlass.Constexpr[bool] = False,
         sRelBiasWarp: cute.Tensor | None = None,
+        rel_pending: cute.Tensor | None = None,
     ) -> Tuple[cute.Int32, cute.Int32, cute.Int32]:
         """Update online-softmax statistics and publish P for one KV block.
 
@@ -3306,9 +3313,15 @@ class FlashAttentionForwardSm100:
         tScP_shape = (tScS_shape[0], tilePlikeFP32)  # (128, 64)
 
         if const_expr(self.staged_rel_bias_extent is not None and not skip_score_mod):
-            # The first chunk's copy runs while this warp waits for S.
             rel_rows = self.staged_rel_bias_rows(thr_mma_qk, thr_tmem_load, head_idx, m_block, seqlen, head_divmod)
-            self.copy_rel_bias_chunk(sRelBiasWarp[None, 0], rel_rows, n_block, 0, seqlen, aux_data)
+            if rel_pending[0] != n_block:
+                # Not copied ahead (a tile's first block, or after blocks outside score_mod_window):
+                # retire the stale copy, then copy this block while the warp waits for S.
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_warp()
+                self.copy_rel_bias_block(sRelBiasWarp, rel_rows, n_block, seqlen, aux_data)
+            # The values past the row's block-wide buffer (an unaligned first position needs them).
+            rel_extra = self.rel_bias_extra(thr_mma_qk, thr_tmem_load, m_block, rel_rows, n_block, seqlen, aux_data)
         # Wait for Si
         if const_expr(self.use_s_ping_pong):
             s_p_o_index = s_p_o_consumer_count & 1
@@ -3366,7 +3379,7 @@ class FlashAttentionForwardSm100:
             elif const_expr(self.staged_rel_bias_extent is not None):
                 self.apply_staged_rel_bias(
                     tSrS_t2r, thr_tmem_load, thr_mma_qk, m_block, n_block, softmax, seqlen,
-                    aux_data, rel_rows, sRelBiasWarp,
+                    aux_data, rel_rows, sRelBiasWarp, rel_pending, rel_extra,
                 )
             elif const_expr(self.score_mod is not None):
                 self.apply_score_mod(
@@ -4580,45 +4593,56 @@ class FlashAttentionForwardSm100:
         return cutlass.max(utils.clamp_index(q_idx, seqlen.seqlen_q), 0), h_idx
 
     @cute.jit
-    def copy_rel_bias_chunk(self, sBuf, rel_rows, n_block, chunk, seqlen: SeqlenInfoQK, aux_data: AuxData):
-        """Start the copy of one chunk of the warp's 32 bias rows into sBuf and commit it.
+    def copy_rel_bias_block(self, sBuf, rel_rows, n_block, seqlen: SeqlenInfoQK, aux_data: AuxData):
+        """Start the copy of the warp's 32 bias rows for one K/V block into sBuf and commit it.
 
-        Row r of sBuf holds the bias pairs from the even index at or below the chunk's smallest
-        relative position on, so in-band positions are exact; out-of-band pair indices are clamped
-        into the row (and ignored by the reader).
+        Row r holds the block's bias from the 8-aligned index at or below its smallest relative
+        position on, 16-byte unit u at u ^ (r // 8); the up to 7 values after them come from
+        rel_bias_extra. Out-of-band units are clamped into the row and ignored by the reader.
         """
         width = const_expr(self.rel_bias_chunk)
-        stride = const_expr(width + 2)
-        pairs = const_expr(self.staged_rel_bias_extent // 2)
+        units = const_expr(self.staged_rel_bias_extent // 8)
         bias = aux_data.tensors[0]
         lane = cute.arch.lane_idx()
         q_idx, h_idx = rel_rows
-        start = seqlen.seqlen_k - seqlen.seqlen_q - n_block * self.n_block_size - chunk * width - (width - 1)
-        # Lanes 0-15 copy pairs 0-15 of an even row, lanes 16-31 of the next odd row.
-        half, pair = lane // 16, lane % 16
+        start = seqlen.seqlen_k - seqlen.seqlen_q - n_block * self.n_block_size - (width - 1)
+        # Lanes 0-15 copy the 16 units of an even row, lanes 16-31 those of the next odd row.
+        half, unit = lane // 16, lane % 16
         for rr in cutlass.range_constexpr(16):
             r = 2 * rr + half
             q_r = cute.arch.shuffle_sync(q_idx, r)
             h_r = cute.arch.shuffle_sync(h_idx, r)
-            p = cutlass.max(cutlass.min(((q_r + start) >> 1) + pair, pairs - 1), 0)
-            src = bias.iterator + cute.crd2idx((seqlen.offset_q + q_r, h_r, 2 * p), bias.layout)
-            utils.cp_async_4b((sBuf.iterator + (r * stride + 2 * pair)), src)
-        # Pair 16 of every row: lane = row.
-        p = cutlass.max(cutlass.min(((q_idx + start) >> 1) + 16, pairs - 1), 0)
-        src = bias.iterator + cute.crd2idx((seqlen.offset_q + q_idx, h_idx, 2 * p), bias.layout)
-        utils.cp_async_4b((sBuf.iterator + (lane * stride + 32)), src)
+            u = cutlass.max(cutlass.min(((q_r + start) >> 3) + unit, units - 1), 0)
+            src = bias.iterator + cute.crd2idx((seqlen.offset_q + q_r, h_r, 8 * u), bias.layout)
+            utils.cp_async_16b(sBuf.iterator + (r * width + 8 * (unit ^ (r >> 3))), src)
         cute.arch.cp_async_commit_group()
+
+    @cute.jit
+    def rel_bias_extra(self, thr_mma_qk, thr_tmem_load, m_block, rel_rows, n_block, seqlen: SeqlenInfoQK, aux_data: AuxData):
+        """The bias of this row's first 7 columns, read directly (clamped; the reader band-checks)."""
+        cS = cute.make_identity_tensor((self.m_block_size, self.n_block_size))
+        cS = cute.domain_offset((m_block * self.m_block_size, n_block * self.n_block_size), cS)
+        tScS_t2r = thr_tmem_load.partition_D(thr_mma_qk.partition_C(cS)[(None, None), 0, 0])
+        q_idx, h_idx = rel_rows
+        offset = seqlen.seqlen_k - seqlen.seqlen_q
+        bias = aux_data.tensors[0]
+        extra = cute.make_rmem_tensor((7,), Float32)
+        for i in cutlass.range_constexpr(7):
+            rel = cutlass.max(cutlass.min(q_idx + offset - tScS_t2r[i][1], self.staged_rel_bias_extent - 1), 0)
+            extra[i] = Float32(bias[seqlen.offset_q + q_idx, h_idx, rel])
+        return extra
 
     @cute.jit
     def apply_staged_rel_bias(
         self, tSrS_t2r, thr_tmem_load, thr_mma_qk, m_block, n_block, softmax,
-        seqlen: SeqlenInfoQK, aux_data: AuxData, rel_rows, sRelBiasWarp: cute.Tensor,
+        seqlen: SeqlenInfoQK, aux_data: AuxData, rel_rows, sRelBiasWarp: cute.Tensor, rel_pending,
+        rel_extra,
     ):
         """scores * softmax_scale + rel_bias, the rel_bias read through shared memory.
 
         Each thread holds one row, so a direct read is a 32-row gather per warp load. The warp
-        copies 32 rows x 32 columns per chunk (copy_rel_bias_chunk, double-buffered), then each
-        thread reads its own row.
+        copies its 32 rows x block columns (copy_rel_bias_block), each thread reads its own row,
+        and the copy of the next block starts while this block's softmax runs.
         """
         extent = self.staged_rel_bias_extent
         cS = cute.make_identity_tensor((self.m_block_size, self.n_block_size))
@@ -4627,30 +4651,27 @@ class FlashAttentionForwardSm100:
         lane = cute.arch.lane_idx()
         q_idx = rel_rows[0]
         offset = seqlen.seqlen_k - seqlen.seqlen_q
-        n_vals = const_expr(cute.size(tSrS_t2r.shape))
         width = const_expr(self.rel_bias_chunk)
-        stride = const_expr(width + 2)
-        n_chunks = const_expr(n_vals // width)
-        for chunk in cutlass.range_constexpr(n_chunks):
-            if const_expr(chunk + 1 < n_chunks):
-                self.copy_rel_bias_chunk(
-                    sRelBiasWarp[None, (chunk + 1) % 2], rel_rows, n_block, chunk + 1, seqlen, aux_data
-                )
-                cute.arch.cp_async_wait_group(1)
-            else:
-                cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_warp()
-            sBuf = sRelBiasWarp[None, chunk % 2]
-            # Smallest relative position of the chunk in this row, rounded down to even.
-            base = ((q_idx + offset - n_block * self.n_block_size - chunk * width - (width - 1)) >> 1) << 1
-            for j in cutlass.range_constexpr(width):
-                i = chunk * width + j
-                rel = q_idx + offset - tScS_t2r[i][1]
-                value = Float32(sBuf[lane * stride + rel - base])
-                if rel < 0 or rel >= extent:
-                    value = Float32(0.0)
-                tSrS_t2r[i] = tSrS_t2r[i] * softmax.softmax_scale + value
-            cute.arch.sync_warp()
+        swz = lane >> 3
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_warp()
+        # Smallest relative position of the block in this row, rounded down to a multiple of 8.
+        base = ((q_idx + offset - n_block * self.n_block_size - (width - 1)) >> 3) << 3
+        for i in cutlass.range_constexpr(cute.size(tSrS_t2r.shape)):
+            rel = q_idx + offset - tScS_t2r[i][1]
+            pos = rel - base
+            if const_expr(i < 7):
+                pos = cutlass.min(pos, width - 1)
+            value = Float32(sRelBiasWarp[lane * width + 8 * ((pos >> 3) ^ swz) + (pos & 7)])
+            if const_expr(i < 7):
+                if rel - base >= width:
+                    value = rel_extra[i]
+            if rel < 0 or rel >= extent:
+                value = Float32(0.0)
+            tSrS_t2r[i] = tSrS_t2r[i] * softmax.softmax_scale + value
+        cute.arch.sync_warp()
+        self.copy_rel_bias_block(sRelBiasWarp, rel_rows, n_block - 1, seqlen, aux_data)
+        rel_pending[0] = n_block - 1
 
     @cute.jit
     def score_mod_n_blocks(self, seqlen: SeqlenInfoQK, q_block: Int32):
