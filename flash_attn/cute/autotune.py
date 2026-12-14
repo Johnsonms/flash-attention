@@ -239,11 +239,12 @@ def compile_bucket(config: FwdConfig, head_dim_v: int) -> tuple[FwdConfig, tuple
     Main kernels key on fwd_codegen_config; the combine kernel keys on its geometry, and at
     head_dim 512 also on the split-count class that picks its width (_hd512_combine_config).
     """
-    combine = None
-    if config.num_splits > 1:
-        combine = combine_kernel_geometry(head_dim_v, config.num_splits)
-        if head_dim_v == 512:
-            combine = (*combine, _hd512_combine_split_class(config.num_splits))
+    if config.num_splits <= 1:
+        # Keep dynamic varlen distinct until the runtime key can see the semaphore.
+        return config, None
+    combine = combine_kernel_geometry(head_dim_v, config.num_splits)
+    if head_dim_v == 512:
+        combine = (*combine, _hd512_combine_split_class(config.num_splits))
     return fwd_codegen_config(config), combine
 
 
