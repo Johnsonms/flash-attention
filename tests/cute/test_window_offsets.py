@@ -89,6 +89,10 @@ def test_window_offsets_backward(window):
         assert all(t.abs().max().item() == 0 for t in grads)
 
 
+@pytest.mark.skip(
+    reason="vLLM fork: causal / local compose with a mask_mod (see "
+    "test_window_normalization.py::test_mask_mod_keeps_causal_window); upstream ignores both"
+)
 @pytest.mark.parametrize(
     "extra",
     [
