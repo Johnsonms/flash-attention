@@ -36,7 +36,7 @@ import types as _types
 
 sys.modules.setdefault("flash_attn_2_cuda", _types.ModuleType("flash_attn_2_cuda"))
 try:
-    from flash_attn.cute.interface import _flash_attn_fwd as _cute_flash_attn_fwd
+    from flash_attn.cute.interface import TensorwiseScales, _flash_attn_fwd as _cute_flash_attn_fwd
     from flash_attn.cute.testing import attention_ref
 except Exception:  # pragma: no cover - exercised only when the cute path is unavailable
     _cute_flash_attn_fwd = None
@@ -88,9 +88,7 @@ def _cute_dequant_paged_attention(
         v=value_cache_fp8,
         softmax_scale=softmax_scale,
         causal=True,
-        q_descale=None,
-        k_descale=k_descale,
-        v_descale=v_descale,
+        scales=TensorwiseScales(None, k_descale, v_descale),
         cu_seqlens_q=cu_query_lens,
         seqused_k=kv_lens_t,
         max_seqlen_q=max(query_lens),
@@ -949,7 +947,7 @@ def _bench_capturable_fn(backend: str, ins: dict):
             _cute_flash_attn_fwd(
                 q=q, k=k8, v=v8,
                 softmax_scale=softmax_scale, causal=True,
-                q_descale=q_descale_id, k_descale=k_descale, v_descale=v_descale,
+                scales=TensorwiseScales(q_descale_id, k_descale, v_descale),
                 cu_seqlens_q=cu, seqused_k=seqused,
                 max_seqlen_q=mq, max_seqlen_k=mk,
                 page_table=pt, out=out_buf, fp8_kv_dequant=True,
@@ -1332,7 +1330,7 @@ if __name__ == "__main__":
         sys.path.insert(0, _FA_REPO_ROOT)
     if _cute_flash_attn_fwd is None:
         try:
-            from flash_attn.cute.interface import _flash_attn_fwd as _cute_flash_attn_fwd
+            from flash_attn.cute.interface import TensorwiseScales, _flash_attn_fwd as _cute_flash_attn_fwd
             from flash_attn.cute.testing import attention_ref
         except Exception:  # pragma: no cover
             _cute_flash_attn_fwd = None
